@@ -2,6 +2,7 @@
 #include "DAP_config.h"
 #include "DAP.h"
 #include "dap_validate.h"
+#include "../usb_bootloader/boot_config.h"
 
 static const uint8_t ms_compat[] = {
     40,0,0,0, 0,1, 4,0, 1,0,0,0,0,0,0,0,
@@ -32,16 +33,24 @@ static volatile uint8_t tx_active, reset_pending;
 static volatile uint32_t milliseconds, last_activity;
 static volatile uint8_t activity_seen;
 
+static const uint8_t enter_boot_request[] = {ID_DAP_Vendor0, 'B', 'O', 'O', 'T', 1};
+enum { BOOT_IDLE, BOOT_WAIT_ACK, BOOT_ACKED };
+static volatile uint8_t boot_state;
+static uint32_t boot_response_sequence;
+static uint32_t boot_requested_at;
+
 static void activity(void) { last_activity = milliseconds; activity_seen = 1; }
 static void rx_enable(void) {
     UEP_CTRL_RX(2) = (UEP_CTRL_RX(2) & ~USBFS_UEP_R_RES_MASK) |
-        ((received - sent < SLOT_COUNT) ? USBFS_UEP_R_RES_ACK : USBFS_UEP_R_RES_NAK);
+        ((boot_state == BOOT_IDLE && received - sent < SLOT_COUNT) ?
+         USBFS_UEP_R_RES_ACK : USBFS_UEP_R_RES_NAK);
 }
 void dap_usb_reset(void) {
     DAP_TransferAbort = 1;
     ++epoch;
     received = processed = sent = 0;
     tx_active = 0;
+    if (boot_state == BOOT_WAIT_ACK) boot_state = BOOT_IDLE;
     reset_pending = 1;
     PORT_OFF();
 }
@@ -66,7 +75,7 @@ void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len) {
         UEP_CTRL_RX(2) ^= USBFS_UEP_R_TOG;
         return;
     }
-    if (len <= 0 || (unsigned)len > DAP_PACKET_SIZE) return;
+    if (boot_state != BOOT_IDLE || len <= 0 || (unsigned)len > DAP_PACKET_SIZE) return;
     activity();
     /* Abort is asynchronous and has no response packet. */
     if (data[0] == ID_DAP_TransferAbort) { DAP_TransferAbort = 1; return; }
@@ -81,6 +90,10 @@ int HandleInRequest(struct _USBState *ctx, int ep, uint8_t *data, int len) {
     (void)ctx; (void)data; (void)len;
     if (ep == 1 && tx_active) {
         ++sent; tx_active = 0; activity(); rx_enable();
+        if (boot_state == BOOT_WAIT_ACK && sent == boot_response_sequence) {
+            boot_state = BOOT_ACKED;
+            return 0;
+        }
         /* fsusb toggles DATA0/1 and arms the returned length after this callback.
          * Keep the next completed response flowing even while main does SWD.
          * The slot stays immutable until its IN completion releases it. */
@@ -93,6 +106,15 @@ int HandleInRequest(struct _USBState *ctx, int ep, uint8_t *data, int len) {
         }
     }
     return 0;
+}
+static void reboot_to_bootloader(void) __attribute__((noreturn));
+static void reboot_to_bootloader(void) {
+    PORT_OFF();
+    USBFSReset();
+    __disable_irq();
+    R8_GLOB_RESET_KEEP = BOOT_REQUEST_MARKER;
+    SYS_SAFE_ACCESS(R8_RST_WDOG_CTRL |= RB_SOFTWARE_RESET;);
+    for (;;) { }
 }
 void SysTick_Handler(void) DAP_IRQ_ATTRIBUTE;
 void SysTick_Handler(void) {
@@ -116,9 +138,14 @@ int main(void) {
         uint8_t request[64], response[64];
         unsigned length = 0;
         NVIC_DisableIRQ(USB_IRQn);
+        if (boot_state == BOOT_ACKED) reboot_to_bootloader();
+        if (boot_state == BOOT_WAIT_ACK && milliseconds - boot_requested_at >= 2000) {
+            boot_state = BOOT_IDLE;
+            rx_enable();
+        }
         if (reset_pending) { DAP_Setup(); reset_pending = 0; }
         uint32_t generation = epoch, current = processed;
-        int ready = USBFSCTX.USBFS_DevConfig && current != received;
+        int ready = boot_state == BOOT_IDLE && USBFSCTX.USBFS_DevConfig && current != received;
         unsigned slot = current % SLOT_COUNT;
         if (ready) {
             length = request_len[slot];
@@ -129,12 +156,26 @@ int main(void) {
             /* Local copies survive a USB reset/reuse of the ring during SWD. */
             unsigned n = 1;
             response[0] = ID_DAP_Invalid;
-            if (dap_validate(request,length)) n = DAP_ExecuteCommand(request,response) & 0xffff;
+            int enter_boot = length == sizeof(enter_boot_request) &&
+                memcmp(request, enter_boot_request, sizeof(enter_boot_request)) == 0;
+            if (enter_boot) {
+                response[0] = ID_DAP_Vendor0;
+                response[1] = DAP_OK;
+                n = 2;
+            } else if (dap_validate(request,length)) {
+                n = DAP_ExecuteCommand(request,response) & 0xffff;
+            }
             NVIC_DisableIRQ(USB_IRQn);
             if (epoch == generation) {
                 memcpy(responses[slot],response,n);
                 response_len[slot] = n;
                 ++processed;
+                if (enter_boot) {
+                    boot_response_sequence = processed;
+                    boot_requested_at = milliseconds;
+                    boot_state = BOOT_WAIT_ACK;
+                    rx_enable();
+                }
             } else PORT_OFF();
             NVIC_EnableIRQ(USB_IRQn);
         }

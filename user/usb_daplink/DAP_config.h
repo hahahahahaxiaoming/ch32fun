@@ -29,7 +29,7 @@
 #define TARGET_FIXED 0
 
 __STATIC_INLINE uint8_t DAP_GetVendorString(char *s) { strcpy(s,DAP_VENDOR); return sizeof(DAP_VENDOR); }
-__STATIC_INLINE uint8_t DAP_GetProductString(char *s) { strcpy(s,DAP_PRODUCT); return sizeof(DAP_PRODUCT); }
+__STATIC_INLINE uint8_t DAP_GetProductString(char *s) { strcpy(s,DAP_INTERFACE); return sizeof(DAP_INTERFACE); }
 __STATIC_INLINE uint8_t DAP_GetSerNumString(char *s) { strcpy(s,dap_serial); return sizeof(dap_serial); }
 __STATIC_INLINE uint8_t DAP_GetProductFirmwareVersionString(char *s) { strcpy(s,"1.0.0"); return 6; }
 __STATIC_INLINE uint8_t DAP_GetTargetDeviceVendorString(char *s) { (void)s; return 0; }

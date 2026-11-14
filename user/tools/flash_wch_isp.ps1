@@ -48,10 +48,16 @@ function Get-Ch570App([string]$Mode) {
     if ($Mode -eq 'daplink') {
         $patterns = @(
             '12-01-00-02-00-00-00-40-28-0D-04-02'
-            '09-02-20-00-01-01-00-80-32-09-04-00-00-02-FF-00-00-02-07-05-02-02-40-00-00-07-05-81-02-40-00-00'
             [BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes('DeviceInterfaceGUIDs'))
             [BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes("{CDB3B5AD-293B-4663-AA36-1AAE46463776}`0`0"))
         )
+        # Accept both the shared product string (2) and the dedicated interface string (4).
+        $configPrefix = '09-02-20-00-01-01-00-80-32-09-04-00-00-02-FF-00-00-'
+        $endpoints = '-07-05-02-02-40-00-00-07-05-81-02-40-00-00'
+        if (!($appHex.Contains($configPrefix + '02' + $endpoints) -or
+              $appHex.Contains($configPrefix + '04' + $endpoints))) {
+            throw "Invalid DAPLink USB configuration descriptor: $appPath"
+        }
         foreach ($pattern in $patterns) {
             if (!$appHex.Contains($pattern)) { throw "Invalid DAPLink USB descriptors: $appPath" }
         }

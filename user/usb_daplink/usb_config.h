@@ -32,7 +32,7 @@ static const uint8_t device_descriptor[] = {
 };
 static const uint8_t config_descriptor[] = {
     9,2,32,0,1,1,0,0x80,50,
-    9,4,0,0,2,0xff,0,0,2,
+    9,4,0,0,2,0xff,0,0,4,
     /* CMSIS-DAP order: Bulk OUT first, Bulk IN second. */
     7,5,0x02,2,64,0,0,
     7,5,0x81,2,64,0,0
@@ -42,6 +42,8 @@ static const struct { uint8_t len,type; uint16_t text[sizeof(DAP_VENDOR)-1]; } m
     {sizeof(manufacturer),3,u"" DAP_VENDOR};
 static const struct { uint8_t len,type; uint16_t text[sizeof(DAP_PRODUCT)-1]; } product =
     {sizeof(product),3,u"" DAP_PRODUCT};
+static const struct { uint8_t len,type; uint16_t text[sizeof(DAP_INTERFACE)-1]; } dap_interface =
+    {sizeof(dap_interface),3,u"" DAP_INTERFACE};
 static const uint8_t ms_string[] = {18,3,'M',0,'S',0,'F',0,'T',0,'1',0,'0',0,'0',0,DAP_MS_VENDOR_CODE,0};
 static const struct descriptor_list_struct {
     uint32_t lIndexValue;
@@ -54,6 +56,7 @@ static const struct descriptor_list_struct {
     {0x04090301,(const uint8_t *)&manufacturer,sizeof(manufacturer)},
     {0x04090302,(const uint8_t *)&product,sizeof(product)},
     {0x04090303,(const uint8_t *)&usb_serial,sizeof(usb_serial)},
+    {0x04090304,(const uint8_t *)&dap_interface,sizeof(dap_interface)},
     {0x03ee,ms_string,sizeof(ms_string)},
     {0x040903ee,ms_string,sizeof(ms_string)}
 };
