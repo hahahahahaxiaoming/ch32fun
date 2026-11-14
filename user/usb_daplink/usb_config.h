@@ -18,12 +18,12 @@
 #define FUSB_FROM_RAM 1
 void dap_usb_reset(void);
 #define FUSB_RESET_CALLBACK dap_usb_reset
-/* Development identity, following the sibling bridge. Override for production. */
+/* Default USB IDs used by Arm DAPLink. */
 #ifndef FUSB_USB_VID
-#define FUSB_USB_VID 0x1A86
+#define FUSB_USB_VID 0x0D28
 #endif
 #ifndef FUSB_USB_PID
-#define FUSB_USB_PID 0x0003
+#define FUSB_USB_PID 0x0204
 #endif
 #define DAP_MS_VENDOR_CODE 0x20
 static const uint8_t device_descriptor[] = {
@@ -38,8 +38,10 @@ static const uint8_t config_descriptor[] = {
     7,5,0x81,2,64,0,0
 };
 static const uint8_t language[] = {4,3,9,4};
-static const struct { uint8_t len,type; uint16_t text[7]; } manufacturer = {16,3,u"ch32fun"};
-static const struct { uint8_t len,type; uint16_t text[18]; } product = {38,3,u"CH570 CMSIS-DAP v2"};
+static const struct { uint8_t len,type; uint16_t text[sizeof(DAP_VENDOR)-1]; } manufacturer =
+    {sizeof(manufacturer),3,u"" DAP_VENDOR};
+static const struct { uint8_t len,type; uint16_t text[sizeof(DAP_PRODUCT)-1]; } product =
+    {sizeof(product),3,u"" DAP_PRODUCT};
 static const uint8_t ms_string[] = {18,3,'M',0,'S',0,'F',0,'T',0,'1',0,'0',0,'0',0,DAP_MS_VENDOR_CODE,0};
 static const struct descriptor_list_struct {
     uint32_t lIndexValue;

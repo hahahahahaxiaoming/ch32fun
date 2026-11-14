@@ -55,20 +55,21 @@ make
 - UART 使用 `tools/flash_factory_CH570_uart.bat`。
 - RS485 使用 `tools/flash_factory_CH570_rs485.bat`。
 
-当前 `EraseCodeFlash=$true`，会先整片擦除 CodeFlash。
+两个 BAT 都调用共享的 `../tools/flash_wch_isp.ps1`。当前 `EraseCodeFlash=$true`，会先整片擦除 CodeFlash。
 
 ## 通过 USB 单独烧录 Bootloader
 
-在 `tools/flash_bootloader.ps1` 中将 `EraseCodeFlash` 设为 `$false`，让目标板进入**原厂 USB ISP**，然后在 `user/usb_uart_bridge` 运行以下命令。
+在共享的 `../tools/flash_wch_isp.ps1` 中将 `EraseCodeFlash` 设为 `$false`，让目标板进入**原厂 USB ISP**，然后在 `user/usb_uart_bridge` 运行以下命令。烧录后可把共享配置恢复为 `$true`。
 
 ```powershell
 make -C ../usb_bootloader CH570
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/flash_bootloader.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../tools/flash_wch_isp.ps1
 ```
 
 ## 通过 HID Boot 手动恢复 APP
 
 按住目标板的 **PA7 Boot 键**上电，上电后松开。确认只有目标板枚举为 `1209:B003`，再运行对应 BAT，或在仓库根目录按板型选一条命令。
+BAT 通过共享的 `../tools/flash_minichlink.ps1` 校验并写入对应的 APP。APP 升级和原厂烧录的 BAT 均可加 `-DryRun` 检查镜像和烧录参数。
 
 **UART**
 
@@ -89,8 +90,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/flash_bootloader.p
 ```powershell
 make -C ../usb_bootloader CH570
 make
-py -3 tools/download.py --mode uart --factory-image
-py -3 tools/download.py --mode rs485 --factory-image
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../tools/flash_wch_isp.ps1 -Mode uart -ImageOnly
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../tools/flash_wch_isp.ps1 -Mode rs485 -ImageOnly
 ```
 
 按板型选择镜像，通过编程器或原厂 USB ISP 从 `0x0000` 烧录。

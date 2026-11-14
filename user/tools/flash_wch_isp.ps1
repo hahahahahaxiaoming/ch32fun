@@ -1,13 +1,101 @@
 param(
     [ValidateRange(0, 3600)][int]$TimeoutSeconds = 120,
-    [ValidateSet('uart', 'rs485')][string]$Mode,
+    [ValidateSet('daplink', 'uart', 'rs485')][string]$Mode,
     [switch]$DetectOnly,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$ImageOnly,
+    [switch]$ValidateOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$userDirectory = Split-Path $PSScriptRoot -Parent
+$bootloaderPath = Join-Path $userDirectory 'usb_bootloader\build\CH570\usb_bootloader.bin'
+$appAddress = 0x1000
 
-# CH570 factory USB ISP settings shared by the UART and RS485 download modes.
+function Get-Ch570Bootloader {
+    if (!(Test-Path -LiteralPath $bootloaderPath -PathType Leaf)) {
+        throw "Missing $bootloaderPath. Build usb_bootloader for CH570 first."
+    }
+    $boot = [IO.File]::ReadAllBytes($bootloaderPath)
+    if ($boot.Length -lt 4 -or $boot.Length -gt $appAddress -or
+        ([BitConverter]::ToUInt32($boot, 0) -band 0x7f) -ne 0x6f) {
+        throw "Invalid CH570 bootloader image: $bootloaderPath"
+    }
+    return ,$boot
+}
+
+function Get-Ch570App([string]$Mode) {
+    if ($Mode -eq 'daplink') {
+        $appPath = Join-Path $userDirectory 'usb_daplink\build\CH570\usb_daplink.bin'
+        $factoryName = 'usb_daplink_factory.bin'
+    } else {
+        $appPath = Join-Path $userDirectory "usb_uart_bridge\build\CH570\$Mode\usb_$Mode.bin"
+        $factoryName = "usb_${Mode}_CH570_factory.bin"
+    }
+    if (!(Test-Path -LiteralPath $appPath -PathType Leaf)) {
+        throw "Missing $appPath. Build the $Mode firmware first."
+    }
+    $app = [IO.File]::ReadAllBytes($appPath)
+    if ($app.Length -lt 24 -or $app.Length -gt 236KB -or
+        [BitConverter]::ToUInt32($app, 0x14) -ne 4093230505) {
+        throw "Invalid CH570 APP image at 0x1000: $appPath"
+    }
+    $entry = [BitConverter]::ToUInt32($app, 0)
+    if (($entry -band 0x7f) -ne 0x6f -and ($entry -band 0xe003) -ne 0xa001) {
+        throw "Invalid APP entry instruction: $appPath"
+    }
+    $appHex = [BitConverter]::ToString($app)
+    if ($Mode -eq 'daplink') {
+        $patterns = @(
+            '12-01-00-02-00-00-00-40-28-0D-04-02'
+            '09-02-20-00-01-01-00-80-32-09-04-00-00-02-FF-00-00-02-07-05-02-02-40-00-00-07-05-81-02-40-00-00'
+            [BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes('DeviceInterfaceGUIDs'))
+            [BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes("{CDB3B5AD-293B-4663-AA36-1AAE46463776}`0`0"))
+        )
+        foreach ($pattern in $patterns) {
+            if (!$appHex.Contains($pattern)) { throw "Invalid DAPLink USB descriptors: $appPath" }
+        }
+    } else {
+        $expectedPid = if ($Mode -eq 'uart') { '01-00' } else { '02-00' }
+        $otherPid = if ($Mode -eq 'uart') { '02-00' } else { '01-00' }
+        $matchesMode = $false
+        $matchesOtherMode = $false
+        foreach ($prefix in @('12-01-00-02-02-02-00-40-86-1A-', '12-01-00-02-EF-02-01-40-86-1A-')) {
+            $matchesMode = $matchesMode -or $appHex.Contains($prefix + $expectedPid)
+            $matchesOtherMode = $matchesOtherMode -or $appHex.Contains($prefix + $otherPid)
+        }
+        if (!$matchesMode -or $matchesOtherMode) {
+            throw "APP USB identity does not match ${Mode}: $appPath"
+        }
+    }
+    Write-Host "PASS: $appPath ($($app.Length) bytes), APP address 0x1000"
+    [pscustomobject]@{
+        Path = $appPath
+        Bytes = $app
+        FactoryPath = Join-Path (Split-Path $appPath -Parent) $factoryName
+    }
+}
+
+function Join-Ch570Firmware([byte[]]$Boot, [byte[]]$App) {
+    $combined = New-Object byte[] ($appAddress + $App.Length)
+    [Array]::Copy($Boot, $combined, $Boot.Length)
+    for ($offset = $Boot.Length; $offset -lt $appAddress; $offset++) {
+        $combined[$offset] = 0xff
+    }
+    [Array]::Copy($App, 0, $combined, $appAddress, $App.Length)
+    return ,$combined
+}
+
+# Shared APP validation entry point for flash_minichlink.ps1.
+if ($ValidateOnly) {
+    if (!$Mode -or $DetectOnly -or $DryRun -or $ImageOnly) {
+        throw 'Use ValidateOnly with Mode and without other switches.'
+    }
+    Get-Ch570App $Mode
+    return
+}
+
+# CH570 factory USB ISP settings shared by the factory download scripts.
 # Use $true or $false for switches.
 $CodeProtect        = $true    # Keep code/data protection enabled as in the vendor USB profile.
 $ResetPinEnabled    = $false   # Enable external manual reset.
@@ -26,6 +114,9 @@ if ($ResetPinEnabled -and $ResetPin -eq 'PA7') {
 if ($ProtectBytes -notin @(0, 0x1000)) {
     throw 'ProtectBytes must be 0 or 0x1000 so the APP remains writable.'
 }
+if ($ImageOnly -and (!$Mode -or $DetectOnly -or $DryRun)) {
+    throw 'Use ImageOnly with Mode and without DetectOnly or DryRun.'
+}
 if ($EraseCodeFlash -and !$Mode -and !$DetectOnly -and !$DryRun) {
     throw 'Full CodeFlash erase requires a Bootloader + APP factory download.'
 }
@@ -33,26 +124,13 @@ if ($EraseCodeFlash -and !$Mode -and !$DetectOnly -and !$DryRun) {
 $profileLine = 3   # McuSer in the vendor chip list.
 $romLine = 0x13    # Family byte returned by the CH570 ROM ISP.
 $chipType = 0x70
-$image = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\usb_bootloader\build\CH570\usb_bootloader.bin'))
-$appAddress = 0x1000
-if ($Mode) {
-    $appImage = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\CH570\$Mode\usb_$Mode.bin"))
-}
 $ispDirectory = Join-Path $PSScriptRoot 'WCHISPTool_CH57x-59x'
 $dll = Join-Path $ispDirectory 'WCH55xISPDLL.dll'
-if ($DryRun) {
-    Write-Host "USB ISP DLL: $dll"
-    Write-Host "CH570 (profile line $profileLine, ROM line $romLine, type $chipType): $image at 0x0000"
-    if ($Mode) { Write-Host "CH570 ${Mode}: $appImage at 0x1000" }
-    Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
-    Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
-    exit 0
-}
-if (!(Test-Path -LiteralPath $dll -PathType Leaf)) {
+if (!$ImageOnly -and !(Test-Path -LiteralPath $dll -PathType Leaf)) {
     throw "Missing WCH USB ISP DLL: $dll"
 }
 
-if ([Environment]::Is64BitProcess) {
+if (!$DryRun -and !$ImageOnly -and [Environment]::Is64BitProcess) {
     $x86PowerShell = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
     if (!(Test-Path -LiteralPath $x86PowerShell -PathType Leaf)) {
         throw '32-bit Windows PowerShell is required by WCH55xISPDLL.dll.'
@@ -66,53 +144,29 @@ if ([Environment]::Is64BitProcess) {
 }
 
 if (!$DetectOnly) {
-    if (!(Test-Path -LiteralPath $image -PathType Leaf)) {
-        throw "Missing $image. Run 'make -C ../usb_bootloader CH570' in usb_uart_bridge."
-    }
-    $code = [IO.File]::ReadAllBytes($image)
-    if ($code.Length -lt 4 -or $code.Length -gt $appAddress -or
-        (([BitConverter]::ToUInt32($code, 0) -band 0x7f) -ne 0x6f)) {
-        throw "Invalid bootloader image: $image"
-    }
-
+    $code = Get-Ch570Bootloader
     if ($Mode) {
-        if (!(Test-Path -LiteralPath $appImage -PathType Leaf)) {
-            throw "Missing $appImage. Run 'make $Mode' in usb_uart_bridge."
+        $app = Get-Ch570App $Mode
+        $code = Join-Ch570Firmware $code $app.Bytes
+        if (!$DryRun) {
+            [IO.File]::WriteAllBytes($app.FactoryPath, $code)
+            Write-Host "Factory image: $($app.FactoryPath) (program at 0x0000)"
         }
-        $app = [IO.File]::ReadAllBytes($appImage)
-        if ($app.Length -lt 24 -or $app.Length -gt 236KB -or
-            [BitConverter]::ToUInt32($app, 0x14) -ne [Convert]::ToUInt32('F3F9BDA9', 16)) {
-            throw "Invalid CH570 APP image at 0x1000: $appImage"
-        }
-        $entry = [BitConverter]::ToUInt32($app, 0)
-        if (($entry -band 0x7f) -ne 0x6f -and ($entry -band 0xe003) -ne 0xa001) {
-            throw "Invalid APP entry instruction: $appImage"
-        }
-        $deviceDescriptors = @(
-            '12-01-00-02-02-02-00-40-86-1A-'
-            '12-01-00-02-EF-02-01-40-86-1A-'
-        )
-        $appHex = [BitConverter]::ToString($app)
-        $expectedPid = if ($Mode -eq 'uart') { '01-00' } else { '02-00' }
-        $otherPid = if ($Mode -eq 'uart') { '02-00' } else { '01-00' }
-        $matchesMode = $false
-        $matchesOtherMode = $false
-        foreach ($descriptor in $deviceDescriptors) {
-            $matchesMode = $matchesMode -or $appHex.Contains($descriptor + $expectedPid)
-            $matchesOtherMode = $matchesOtherMode -or $appHex.Contains($descriptor + $otherPid)
-        }
-        if (!$matchesMode -or $matchesOtherMode) {
-            throw "APP USB identity does not match ${Mode}: $appImage"
-        }
-
-        $combined = New-Object byte[] ($appAddress + $app.Length)
-        [Array]::Copy($code, $combined, $code.Length)
-        for ($offset = $code.Length; $offset -lt $appAddress; $offset++) {
-            $combined[$offset] = 0xff
-        }
-        [Array]::Copy($app, 0, $combined, $appAddress, $app.Length)
-        $code = $combined
     }
+}
+
+if ($ImageOnly) { exit 0 }
+if ($DryRun) {
+    Write-Host "USB ISP DLL: $dll"
+    if ($DetectOnly) {
+        Write-Host 'Detection only. No flash write.'
+    } else {
+        Write-Host "CH570 bootloader: $bootloaderPath at 0x0000"
+        if ($Mode) { Write-Host "CH570 factory image: $($app.FactoryPath) ($($code.Length) bytes)" }
+    }
+    Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
+    Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
+    exit 0
 }
 
 Add-Type @'
@@ -210,7 +264,7 @@ try {
     if ($Mode) {
         Write-Host "Programming Bootloader at 0x0000 and $Mode APP at 0x1000 ($($code.Length) bytes)..."
     } else {
-        Write-Host "Programming $image at 0x0000 ($($code.Length) bytes)..."
+        Write-Host "Programming $bootloaderPath at 0x0000 ($($code.Length) bytes)..."
     }
     if ([BridgeWchIsp]::WCH55x_FlashProgramB(0, $code, $code.Length, 1,
             [IntPtr]::Zero, 0, [IntPtr]::Zero) -eq 0) {

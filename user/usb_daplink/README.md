@@ -35,7 +35,7 @@ PA7 在有效 DAP 收发时活动，持续传输时以约 50 ms 亮 / 50 ms 灭�
 
 ```powershell
 make
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/firmware.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../tools/flash_minichlink.ps1 -Mode daplink -ValidateOnly
 ```
 
 输出 `build/CH570/usb_daplink.bin`、`.hex`、`.elf`、`.map` 和 `.lst`。
@@ -49,27 +49,27 @@ Flash 上界为 `0x3C000`，RAM 为 12 KiB，向量表保持 1 KiB 对齐。
 make flash
 ```
 
-只连接一块待升级的 Bootloader 设备。此操作将 APP 写到 `0x1000` 后启动。
+只连接一块待升级的 Bootloader 设备。BAT 通过共享的 `../tools/flash_minichlink.ps1` 将 APP 写到 `0x1000` 后启动。
 APP 的 WinUSB 接口本身不提供升级入口，仍通过 PA7 上电进入 HID Boot。
 
-首次烧录可生成合并镜像：
+首次烧录先编译 Bootloader 和 APP：
 
 ```powershell
 make -C ../usb_bootloader CH570
 make
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/firmware.ps1 -FactoryImage
 ```
 
-生成 `build/CH570/usb_daplink_factory.bin`，将其通过 CH570 原厂 USB ISP
-烧到 `0x0000`。合并脚本仅生成文件，不操作硬件；不要将合并镜像烧到 `0x1000`。
-本工程没有复制串口桥的原厂 ISP 自动烧录脚本，避免其中 UART/RS485 镜像选择逻辑误选。
+双击 `tools/flash_factory_CH570.bat`，在等待期间按住板子的原厂 BOOT 键上电。
+只让目标板进入原厂 USB ISP。BAT 调用共享的 `../tools/flash_wch_isp.ps1`，
+生成 `build/CH570/usb_daplink_factory.bin`，擦除目标的 CodeFlash，
+将 Bootloader 写入 `0x0000`、DAPLink APP 写入 `0x1000`，烧录完成后启动。
+两个 BAT 均可加 `-DryRun` 检查镜像和烧录参数。
+若只需生成原厂烧录镜像，运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ../tools/flash_wch_isp.ps1 -Mode daplink -ImageOnly`。
 
 ## Windows / 调试软件
 
-产品字符串为 `CH570 CMSIS-DAP v2`，序列号为 `DAP-` 加芯片工厂 MAC 的 12 位十六进制值。
-默认 APP VID:PID 为 `1A86:0003`，与本地 UART/RS485 示例区分；这是开发用标识，
-没有声明该 PID 已获得厂商分配。发布产品前在 `usb_config.h` 中换成有权使用的 VID/PID，
-同时修改 `tools/firmware.ps1` 的镜像标识校验。
+USB 厂商字符串为 `Arm`，产品和接口字符串均为 `CMSIS-DAP v2`，默认 APP VID/PID 为 `0D28:0204`。
+序列号为 `DAP-` 加芯片工厂 MAC 的 12 位十六进制值。
 
 USB 接口为 `FF/00/00`，EP2 OUT 和 EP1 IN 均为 64 字节 Bulk。
 提供 Microsoft OS 1.0 描述符（`0xEE` 字符串、WINUSB Compatible ID、
@@ -86,7 +86,7 @@ Windows 10/11 应据此自动绑定 WinUSB；仍需实板确认枚举。
 
 | 设置 | 值 |
 | --- | --- |
-| 调试探针 | CH570 CMSIS-DAP v2（对应 DAP- 序列号） |
+| 调试探针 | CMSIS-DAP v2（对应 DAP- 序列号） |
 | Port | SW |
 | Max Clock | 4 MHz；若该版本菜单没有此档，先选不超过 4 MHz 的邻近档 |
 | Connect | Normal |
