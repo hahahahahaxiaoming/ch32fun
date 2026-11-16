@@ -18,8 +18,24 @@
 #define DAP_JTAG 0
 #define DAP_DEFAULT_PORT 1U
 #define DAP_DEFAULT_SWJ_CLOCK 4000000U
+/* CMSIS-DAP v2 transport packets. The default is the 64-byte form, which is one
+ * USB full-speed packet per command. DAP_BIG_PACKET switches to 512-byte
+ * packets: the host then packs 8x more SWD work into one bulk transfer, paying
+ * one USB round trip per packet instead of one per 64 bytes.
+ *
+ * 512-byte packets need four slots (2 x count) and a 512-byte command/response
+ * pair in RAM; with 12 KB of RAM that only fits with DAP_PACKET_COUNT = 2, which
+ * keeps ~1 KB of transport buffering, the same depth as 16 x 64 bytes. */
+#ifndef DAP_BIG_PACKET
+#define DAP_BIG_PACKET 0
+#endif
+#if DAP_BIG_PACKET
+#define DAP_PACKET_SIZE 512U
+#define DAP_PACKET_COUNT 2U
+#else
 #define DAP_PACKET_SIZE 64U
 #define DAP_PACKET_COUNT 8U
+#endif
 #define SWO_UART 0
 #define SWO_MANCHESTER 0
 #define SWO_STREAM 0
