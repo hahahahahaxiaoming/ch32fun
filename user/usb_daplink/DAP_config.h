@@ -13,13 +13,22 @@
 #define DAP_IRQ_ATTRIBUTE __attribute__((interrupt))
 /* Conservative software clock; actual SWCLK must be measured on hardware. */
 #define IO_PORT_WRITE_CYCLES 2U
+#ifndef SWD_TURBO
+#define SWD_TURBO 1
+#endif
+#if SWD_TURBO
+/* Treat the host's 10 MHz setting as a request for the fastest tested timing. */
+#define DAP_FAST_SWD_CLOCK 10000000U
+#define DELAY_FAST_CYCLES 1U
+#else
+#define DELAY_FAST_CYCLES 2U
+#endif
 #define DELAY_SLOW_CYCLES 3U
 #define DAP_SWD 1
 #define DAP_JTAG 0
 #define DAP_DEFAULT_PORT 1U
 #define DAP_DEFAULT_SWJ_CLOCK 4000000U
-/* CMSIS-DAP v2 transport packets. The default is the 64-byte form, which is one
- * USB full-speed packet per command. DAP_BIG_PACKET switches to 512-byte
+/* CMSIS-DAP v2 transport packets. DAP_BIG_PACKET enables 512-byte
  * packets: the host then packs 8x more SWD work into one bulk transfer, paying
  * one USB round trip per packet instead of one per 64 bytes.
  *
@@ -27,7 +36,7 @@
  * pair in RAM; with 12 KB of RAM that only fits with DAP_PACKET_COUNT = 2, which
  * keeps ~1 KB of transport buffering, the same depth as 16 x 64 bytes. */
 #ifndef DAP_BIG_PACKET
-#define DAP_BIG_PACKET 0
+#define DAP_BIG_PACKET 1
 #endif
 #if DAP_BIG_PACKET
 #define DAP_PACKET_SIZE 512U
@@ -59,7 +68,13 @@ __STATIC_FORCEINLINE void PIN_SWDIO_TMS_SET(void) { funDigitalWrite(PA3,1); }
 __STATIC_FORCEINLINE void PIN_SWDIO_TMS_CLR(void) { funDigitalWrite(PA3,0); }
 __STATIC_FORCEINLINE uint32_t PIN_SWDIO_TMS_IN(void) { return funDigitalRead(PA3); }
 __STATIC_FORCEINLINE uint32_t PIN_SWDIO_IN(void) { return funDigitalRead(PA3); }
-__STATIC_FORCEINLINE void PIN_SWDIO_OUT(uint32_t bit) { funDigitalWrite(PA3,bit & 1); }
+__STATIC_FORCEINLINE void PIN_SWDIO_OUT(uint32_t bit) {
+    /* CH570 has write-one SET/CLR registers. Select the register without
+     * branching on the data bit or touching the LED on the same port. */
+    uintptr_t reg = (uintptr_t)&R32_PA_CLR +
+        (bit & 1U) * ((uintptr_t)&R32_PA_SET - (uintptr_t)&R32_PA_CLR);
+    *(volatile uint32_t *)reg = 1U << 3;
+}
 __STATIC_FORCEINLINE void PIN_SWDIO_OUT_ENABLE(void) { R32_PA_DIR |= 1U << 3; }
 __STATIC_FORCEINLINE void PIN_SWDIO_OUT_DISABLE(void) { R32_PA_DIR &= ~(1U << 3); }
 __STATIC_INLINE void PORT_SWD_SETUP(void) {

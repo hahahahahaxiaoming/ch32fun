@@ -47,6 +47,9 @@
 // Clock Macros
 #define MAX_SWJ_CLOCK(delay_cycles) \
   ((CPU_CLOCK/2U) / (IO_PORT_WRITE_CYCLES + delay_cycles))
+#ifndef DAP_FAST_SWD_CLOCK
+#define DAP_FAST_SWD_CLOCK MAX_SWJ_CLOCK(DELAY_FAST_CYCLES)
+#endif
 
 
          DAP_Data_t DAP_Data;           // DAP Data
@@ -61,7 +64,7 @@ static const char DAP_FW_Ver [] = DAP_FW_VER;
 static void Set_Clock_Delay(uint32_t clock) {
   uint32_t delay;
 
-  if (clock >= MAX_SWJ_CLOCK(DELAY_FAST_CYCLES)) {
+  if (clock >= DAP_FAST_SWD_CLOCK) {
     DAP_Data.fast_clock  = 1U;
     DAP_Data.clock_delay = 1U;
   } else {

@@ -58,7 +58,16 @@
   PIN_SWCLK_SET();                      \
   PIN_DELAY()
 
-#define PIN_DELAY() PIN_DELAY_SLOW(DAP_Data.clock_delay)
+/* The SWD clock calculation always supplies at least one iteration. */
+__STATIC_FORCEINLINE void SWD_PinDelay(uint32_t count) {
+  __ASM volatile (
+    "1: addi %0,%0,-1\n\t"
+    "bnez %0,1b"
+    : "+r" (count)
+  );
+}
+
+#define PIN_DELAY() SWD_PinDelay(clock_delay)
 
 
 // Generate SWJ Sequence
@@ -67,6 +76,7 @@
 //   return: none
 #if ((DAP_SWD != 0) || (DAP_JTAG != 0))
 DAP_SWD_CODE void SWJ_Sequence (uint32_t count, const uint8_t *data) {
+  const uint32_t clock_delay = DAP_Data.clock_delay;
   uint32_t val;
   uint32_t n;
 
@@ -97,6 +107,7 @@ DAP_SWD_CODE void SWJ_Sequence (uint32_t count, const uint8_t *data) {
 //   return: none
 #if (DAP_SWD != 0)
 DAP_SWD_CODE void SWD_Sequence (uint32_t info, const uint8_t *swdo, uint8_t *swdi) {
+  const uint32_t clock_delay = DAP_Data.clock_delay;
   uint32_t val;
   uint32_t bit;
   uint32_t n, k;
@@ -139,6 +150,7 @@ DAP_SWD_CODE void SWD_Sequence (uint32_t info, const uint8_t *swdo, uint8_t *swd
 //   return:  ACK[2:0]
 #define SWD_TransferFunction(speed)     /**/                                    \
 static DAP_SWD_CODE uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *data) { \
+  const uint32_t clock_delay __attribute__((unused)) = DAP_Data.clock_delay;     \
   uint32_t ack;                                                                 \
   uint32_t bit;                                                                 \
   uint32_t val;                                                                 \
@@ -270,7 +282,7 @@ static DAP_SWD_CODE uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *dat
 SWD_TransferFunction(Fast)
 
 #undef  PIN_DELAY
-#define PIN_DELAY() PIN_DELAY_SLOW(DAP_Data.clock_delay)
+#define PIN_DELAY() SWD_PinDelay(clock_delay)
 SWD_TransferFunction(Slow)
 
 
