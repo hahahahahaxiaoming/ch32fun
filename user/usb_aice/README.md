@@ -2,6 +2,17 @@
 
 CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工程复用 CH570 USB FS 驱动和现有 Bootloader，APP 从 0x1000 启动。
 
+## 工程结构
+
+数据路径为 `ICEman / SDK → USB Bulk → AICE 命令 → Andes SDP → BP26 EDM`。AICE 是电脑和探针之间的命令协议。SDP 是探针和 BP26 之间的两线调试协议，PA2 是时钟 TCKC，PA3 是双向数据 TMSC。
+
+| 文件 | 职责 |
+| --- | --- |
+| `main.c` | 初始化 CH570、SDP 和 USB，运行轮询。 |
+| `usb_aice.c` / `usb_aice.h` | USB 端点收发、总线复位、诊断控制请求和 HID Boot 跳转。USB 描述符及端点配置在 `usb_config.h`。 |
+| `aice_protocol.c` / `aice_protocol.h` | AICE 命令解析、响应封装、SBAR、批量读写和跨 USB 包重组。 |
+| `sdp.c` / `sdp.h` | PA2/PA3 时序、BP26 探测、EDM/DTR/DIM、目标总线读写和连接指示灯。`sdp_dim_profiles.h` 由 SDP 层使用。 |
+
 ## 编译和升级
 
 在本目录执行 make，产物为 build/CH570/usb_aice.bin。
@@ -42,6 +53,7 @@ CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工�
 - 已补齐 `SBAR`、`fastin`、`fastout` 和跨 64 字节 USB 包的总线命令重组。一次批量读写最多 256 个字，支持递增和固定地址。实测 1,032 字节的 OUT 请求、1,028 字节的 IN 应答及跨包拆分的普通总线写，20 个 SRAM 原值已恢复。默认固件静态 RAM 为 9,544 字节。记录见 `build/log/bp26-ch570-fast-and-cross-packet-sram-20261128-212950/`。
 - 官方 `mv_download_v3.12.exe` 经自制 CH570 烧完 `Demo_GTCRN_USB` 双核，随后从 SPI Flash 独立读回。Core2 在 `0x20000` 的 173,600 字节，以及 Core1 在 `0x0` 的 66,240 字节，均为零字节差异。复位后的共享区报告 Core2 为 336 MHz，`fault=0`，音频帧完成计数递增。记录见 `build/log/bp26-gtcrn-usb-sdk-cross-packet-burn-20261128-212958/` 和 `build/log/bp26-gtcrn-usb-sdk-readback-20261128-213156/verified.txt`。
 - 此前一次 `make.cmd flash PROJECT=Demo_GTCRN_USB` 成功是在临时适配了本机 SDK 脚本和 ICEman 选择配置的情况下取得的。这些 SDK 改动已撤回，原测试记录已归档在 `build/log/sdk-rollback-evidence-20261128-214219/`。
+- 总线读写只在 SDP 帧返回数据或地址回显的 32 个相位采样，保留命令帧、换向和高电平延时参数。官方烧录器对同一对 `Demo_GTCRN_USB` 镜像的用时合计从 73.891 秒降至 69.608 秒，约缩短 5.8%。两个镜像完整读回均为零差异，恢复运行后 Core2 无错误且音频帧计数持续增加。默认固件静态 RAM 为 9,712 字节。实测记录位于 `build/log/bp26-gtcrn-speed-baseline-20261128-232636/` 和 `build/log/bp26-gtcrn-speed-optimized-20261128-232917/`。
 
 ## 2026-11-16 版本查询验证
 

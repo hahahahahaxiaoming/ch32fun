@@ -2,6 +2,7 @@
 #define AICE_USB_CONFIG_H
 #include "ch32fun.h"
 #include "usb_defines.h"
+#include "usb_aice.h"
 
 #define FUSB_BUFFERS_NUMBER 4
 #define FUSB_EP1_MODE USBFS_EP_MODE_TX
@@ -13,7 +14,6 @@
 #define FUSB_VDD_5V FUNCONF_USE_5V_VDD
 /* USB endpoint DMA buffers live in RAM. Run protocol handling from flash. */
 #define FUSB_FROM_RAM 0
-void aice_usb_reset(void);
 #define FUSB_RESET_CALLBACK aice_usb_reset
 
 static const uint8_t device_descriptor[] = {
