@@ -1516,6 +1516,69 @@ unsigned sdp_write_mem_word(uint32_t word_address, uint32_t value)
     return ((echo ^ expected) & ~1U) == 0;
 }
 
+static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
+    uint32_t port, uint32_t driven, uint32_t value, unsigned start_write, unsigned wait_clocks)
+{
+    // Drive the data and control phases, then release D4 for the target phase.
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        sdp_rotated_pulse(port, driven, value & 1U, 4, 0);
+        sdp_rotated_pulse(port, driven, 0, 8, 0);
+        sdp_rotated_pulse(port, driven, 2, bit == 31 ? 72 : 28, 0);
+        value >>= 1;
+    }
+    sdp_rotated_pulse(port, driven, start_write, 8, 0);
+    sdp_rotated_pulse(port, driven, 1, 8, 0);
+    sdp_rotated_pulse(port, driven, 2, 76, 0);
+    sdp_rotated_pulse(port, driven, 1, 8, 0);
+    if (wait_clocks) {
+        for (unsigned i = 1; i < wait_clocks; ++i)
+            sdp_rotated_pulse(port, driven, 0, 12, 0);
+        sdp_rotated_pulse(port, driven, 0, 100, 0);
+        sdp_rotated_pulse(port, driven, 1, 12, 0);
+        sdp_rotated_pulse(port, driven, 0, 12, 0);
+        sdp_rotated_pulse(port, driven, 2, 80, 0);
+    } else {
+        sdp_rotated_pulse(port, driven, 0, 120, 0);
+        sdp_rotated_pulse(port, driven, 0, 72, 0);
+        sdp_rotated_pulse(port, driven, 0, 24, 0);
+    }
+}
+
+unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
+{
+    static const uint8_t setup[] = {
+        0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x21, 0x09, 0x04, 0x1c, 0x09,
+        0x08, 0x1d, 0x04, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
+    };
+    uint32_t result;
+    if (!sdp_edm_transfer(SDP_WRITE_MISC, EDM_MISC_SBAR, sbar, &result))
+        return 0;
+
+    note_target_transfer();
+    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
+    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    R32_PA_OUT = port;
+    for (unsigned i = 0; i < sizeof(setup); ++i)
+        sdp_rotated_pulse(port, driven, setup[i] & 3U, setup[i] & ~3U, 0);
+
+    // Leave idle clocks for the bus cycle to settle between data scans.
+    const unsigned write_wait = (sbar & 2U) ? 1 : 8;
+    for (unsigned i = 0; i < count; ++i, data += 4) {
+        const uint32_t value = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                               ((uint32_t)data[2] << 8) | data[3];
+        sdp_fastout_shift(port, driven, value, 1, write_wait);
+        // Fixed-address transfers use a second data scan after the first word.
+        if (i && (sbar & 2U))
+            sdp_fastout_shift(port, driven, value, 1, 1);
+    }
+    // Finish the pending write and leave the target's data scan.
+    sdp_fastout_shift(port, driven, 0, 0, write_wait);
+    sdp_fastout_shift(port, driven, 0, 0, 0);
+    sdp_drive_pins(0);
+    last_target_poll = SysTick->CNTL;
+    return 1;
+}
+
 unsigned sdp_edm_transfer(enum SdpEdmOperation operation, unsigned address,
                           uint32_t value, uint32_t *result)
 {

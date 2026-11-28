@@ -211,19 +211,14 @@ static uint8_t probe_fast_memory_read(void)
 static uint8_t probe_fast_memory_write(void)
 {
     const unsigned word_count = (memory_request_length - FAST_HEADER_SIZE) / 4;
-    uint8_t reply[4];
-    unsigned command = 0xff;
-    if (fast_memory_address_valid(word_count, 1)) {
-        for (unsigned offset = FAST_HEADER_SIZE; offset < memory_request_length; offset += 4) {
-            if (!probe_write_mem_word(bus_address >> 2, read_be32(memory_requests + offset), reply) ||
-                reply[0] != 0x2e)
-                goto finished;
-            advance_bus_address();
-        }
-        command = 0x2f;
+    uint32_t response = 0xff000000U;
+    if (fast_memory_address_valid(word_count, 1) && ensure_target() &&
+        sdp_write_mem_batch(bus_address, memory_requests + FAST_HEADER_SIZE, word_count)) {
+        if (!(bus_address & 2U))
+            bus_address += word_count * 4U;
+        response = 0x2f000000U | ((word_count - 1U) << 8);
     }
-finished:
-    write_be32(target_probe_reply, command << 24);
+    write_be32(target_probe_reply, response);
     return 4;
 }
 
@@ -232,7 +227,7 @@ static uint8_t probe_edm(enum ProbeRequest request, unsigned address, uint32_t v
     if (!ensure_target())
         return 0;
 
-    // Fast USB commands use the latched SBAR address with individual SDP word transfers.
+    // Latch SBAR until the host starts a fast USB memory command.
     if (address == EDM_MISC_SBAR) {
         if (request == PROBE_WRITE_MISC) {
             bus_address = value;
