@@ -8,7 +8,8 @@ static uint8_t first_unhandled[AICE_BULK_PACKET_SIZE + 1];
 enum ControlReply {
     CTRL_IDLE, CTRL_HARDWARE, CTRL_FPGA, CTRL_FIRMWARE, CTRL_PIN_STATUS,
     CTRL_BATCH_INFO, CTRL_BATCH_BUF5, CTRL_ICE_STATE, CTRL_WRITE_ACK,
-    CTRL_RESYNC, CTRL_CLOCK_SCAN, CTRL_SET_PIN_STATUS,
+    CTRL_RESYNC, CTRL_CLOCK_SCAN, CTRL_SET_PIN_STATUS, CTRL_CUSTOM_DELAY, CTRL_SRST,
+    CTRL_WRITE_ERROR,
 };
 
 enum { AICE_CLOCK_PROFILE = 0x0a, AICE_CLOCK_AUTO = 0x10, AICE_TIMEOUT_MS = 500 };
@@ -25,6 +26,8 @@ static uint8_t control_replies[][8] __attribute__((aligned(4))) = {
     {0x51, 0},
 };
 static volatile uint8_t control_pending;
+static uint8_t legacy_reset_script;
+static uint8_t control_write_error[4] __attribute__((aligned(4))) = {0xff, 0};
 static volatile uint8_t pending_pin_status;
 static const uint8_t sdp_probe_request[] = {0x80, 'S', 'D', 'P'};
 static volatile uint8_t sdp_probe_mode;
@@ -32,7 +35,7 @@ static uint8_t target_probe_reply[AICE_BULK_PACKET_SIZE] __attribute__((aligned(
 enum ProbeRequest {
     PROBE_IDLE, PROBE_ANDES_SDP, PROBE_AICE_SCAN, PROBE_READ_EDMSR, PROBE_READ_MISC,
     PROBE_WRITE_MISC, PROBE_WRITE_EDMSR, PROBE_READ_DTR, PROBE_READ_EDMSW_DTR,
-    PROBE_EXECUTE_DIM, PROBE_WRITE_DTR, PROBE_WRITE_DTR_EDMSW,
+    PROBE_EXECUTE_DIM, PROBE_PROGRAM_DIM, PROBE_TRIGGER_DIM, PROBE_WRITE_DTR, PROBE_WRITE_DTR_EDMSW,
     PROBE_MEMORY_WORDS, PROBE_FAST_READ, PROBE_FAST_WRITE,
 };
 static volatile enum ProbeRequest target_probe_pending;
@@ -53,6 +56,7 @@ static uint16_t fast_read_word_count;
 static uint32_t bus_address;
 static uint8_t bus_address_valid;
 
+#define LEGACY_DELAY_MS 50U
 #define MEMORY_PACK_IDLE_TICKS (4U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
 
 static uint32_t read_be32(const uint8_t *data)
@@ -256,6 +260,10 @@ static uint8_t probe_edm(enum ProbeRequest request, unsigned address, uint32_t v
     default: return 0;
     }
 
+    // The older burner reinitializes EDM_CTL while the core remains halted.
+    // Keep debug exception routing enabled when it selects V3 EDM mode.
+    if (legacy_reset_script && operation == SDP_WRITE_EDMSR && address == EDM_CTL && value == 0x40U)
+        value |= 0x80000000U;
     uint32_t result;
     const unsigned valid = sdp_edm_transfer(operation, address, value, &result);
     const unsigned write = operation == SDP_WRITE_MISC || operation == SDP_WRITE_EDMSR ||
@@ -272,16 +280,33 @@ static uint8_t probe_edm(enum ProbeRequest request, unsigned address, uint32_t v
     return write ? 4 : 8;
 }
 
+static void probe_program_dim(uint8_t *reply)
+{
+    // The memory request buffer is idle while executing a DIM command.
+    const unsigned ready = ensure_target() &&
+        sdp_program_dim(edm_dim_words, memory_requests, sizeof(memory_requests));
+    write_be32(reply, ready ? 0x2b000300U : 0xff000300U);
+}
+
+static unsigned reset_target(void)
+{
+    uint32_t result;
+    bus_address_valid = 0;
+    if (!ensure_target())
+        return 0;
+    const unsigned asserted = sdp_edm_transfer(SDP_WRITE_MISC, EDM_MISC_CMDR, 4, &result);
+    Delay_Ms(LEGACY_DELAY_MS);
+    const unsigned released = sdp_edm_transfer(SDP_WRITE_MISC, EDM_MISC_CMDR, 0, &result);
+    return asserted && released;
+}
+
 static uint8_t probe_execute_dim(void)
 {
     uint8_t *reply = target_probe_reply;
     memset(reply, 0, 20);
-    reply[0] = 0xff;
-    reply[2] = 3;
-    // The memory request buffer is idle while executing a DIM command.
-    if (!ensure_target() || !sdp_program_dim(edm_dim_words, memory_requests, sizeof(memory_requests)))
+    probe_program_dim(reply);
+    if (reply[0] != 0x2b)
         return 20;
-    reply[0] = 0x2b;
     if (probe_edm(PROBE_WRITE_MISC, EDM_MISC_DBGER, 2, reply + 4) != 4 || reply[4] != 0x28)
         return 20;
     sdp_execute_dim();
@@ -295,6 +320,7 @@ void aice_reset(void)
 {
     first_unhandled[0] = 0;
     control_pending = CTRL_IDLE;
+    legacy_reset_script = 0;
     control_replies[CTRL_PIN_STATUS - 1][5] = 0x05;
     target_probe_pending = PROBE_IDLE;
     target_probe_length = 0;
@@ -426,6 +452,10 @@ void aice_receive(const uint8_t *data, unsigned len)
                           "\x3e\x00\x00\x00\x00\x00\x00\x00"
                           "\x20\x00\x00\x03", 20) == 0) {
         edm_request = PROBE_EXECUTE_DIM;
+    } else if (len == 20 && memcmp(data, "\x2b\x00\x03\x00", 4) == 0) {
+        edm_request = PROBE_PROGRAM_DIM;
+    } else if (len == 8 && memcmp(data, "\x3e\x00\x00\x00\x00\x00\x00\x00", 8) == 0) {
+        edm_request = PROBE_TRIGGER_DIM;
     } else if (len == 4 && data[1] == 0 && data[2] == 0) {
         if (data[0] == 0x21 && (data[3] <= EDM_LAST_BPC || data[3] == EDM_CFG || data[3] == EDM_SW ||
                                  data[3] == EDM_CTL || data[3] == EDM_DIMBR || data[3] == EDM_TECR0))
@@ -459,7 +489,7 @@ void aice_receive(const uint8_t *data, unsigned len)
             edm_address = data[3];
             if (len == 8 || edm_request == PROBE_WRITE_DTR_EDMSW)
                 edm_write_value = read_be32(data + 4);
-            else if (edm_request == PROBE_EXECUTE_DIM)
+            else if (edm_request == PROBE_EXECUTE_DIM || edm_request == PROBE_PROGRAM_DIM)
                 for (unsigned i = 0; i < 4; ++i)
                     edm_dim_words[i] = read_be32(data + 4 + 4 * i);
             target_probe_pending = edm_request;
@@ -499,6 +529,11 @@ void aice_receive(const uint8_t *data, unsigned len)
         if (data[2] == 0x01 && value == 0x02) {
             // AICE TRST: reinitialize the two-wire debug link before acknowledging.
             reply = CTRL_RESYNC;
+        } else if (data[2] == 0x01 && value == 0x01) {
+            reply = CTRL_SRST;
+        } else if (data[2] == 0x0d && value == 0x00010000U) {
+            // ICEman 4.2.2 uses this CUSTOM_DELAY request for its reset script's delay 50.
+            reply = CTRL_CUSTOM_DELAY;
         } else if (data[2] == 0 && value == AICE_CLOCK_AUTO) {
             reply = CTRL_CLOCK_SCAN;
         } else if ((data[2] == 0 && value == AICE_CLOCK_PROFILE) ||
@@ -552,6 +587,16 @@ static uint8_t execute_target_probe(void)
                probe_edm(PROBE_READ_DTR, 0, 0, target_probe_reply + 8) ? 16 : 0;
     case PROBE_EXECUTE_DIM:
         return probe_execute_dim();
+    case PROBE_PROGRAM_DIM:
+        probe_program_dim(target_probe_reply);
+        return 4;
+    case PROBE_TRIGGER_DIM: {
+        const unsigned connected = ensure_target();
+        if (connected)
+            sdp_execute_dim();
+        write_be32(target_probe_reply, connected ? 0x3e000000U : 0xff000000U);
+        return 4;
+    }
     case PROBE_MEMORY_WORDS:
         return probe_memory_words();
     case PROBE_FAST_READ:
@@ -589,13 +634,23 @@ uint8_t *aice_reply(uint32_t now, unsigned *length)
 {
     if (control_pending && !target_probe_length && target_probe_pending != PROBE_FAST_READ &&
         !(target_probe_pending == PROBE_MEMORY_WORDS && memory_reply_offset)) {
-        if (control_pending == CTRL_RESYNC || control_pending == CTRL_CLOCK_SCAN) {
+        if (control_pending == CTRL_CUSTOM_DELAY) {
+            // The host performs the delay after the control acknowledgement.
+            legacy_reset_script = 1;
+            control_pending = CTRL_WRITE_ACK;
+        } else if (control_pending == CTRL_SRST) {
+            control_pending = reset_target() ? CTRL_WRITE_ACK : CTRL_WRITE_ERROR;
+        } else if (control_pending == CTRL_RESYNC || control_pending == CTRL_CLOCK_SCAN) {
             scan_target(control_pending == CTRL_RESYNC);
             control_pending = CTRL_WRITE_ACK;
         } else if (control_pending == CTRL_SET_PIN_STATUS) {
             // Keep the DBGI routing flag for ICEman. SDP uses only TCKC and TMSC.
             control_replies[CTRL_PIN_STATUS - 1][5] = pending_pin_status;
             control_pending = CTRL_WRITE_ACK;
+        }
+        if (control_pending == CTRL_WRITE_ERROR) {
+            *length = 2;
+            return control_write_error;
         }
         *length = control_pending == CTRL_WRITE_ACK ? 2 : 6;
         return control_replies[control_pending - 1];
