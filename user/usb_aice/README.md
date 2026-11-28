@@ -11,6 +11,10 @@ CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工�
 - **已刷入的首版 AICE APP**：首版未实现 BOOT 命令，需先用 PA7/BOOT 键重新上电进入 HID Boot，上电后松开，再双击 tools/flash_CH570.bat（等同于执行 tools\upgrade_CH570.bat -BootMode）。这一步只需一次。Bootloader 空闲约 30 秒会返回 APP。
 - **预览**：两个批处理都支持 -DryRun，例如 tools\flash_CH570.bat -DryRun，可检查镜像路径、APP 标记和 USB 身份。升级时从电脑拔掉原装 AICE，以便选中唯一的 CH570 探针。
 
+## SDK 兼容性验证
+
+目标是在保留 BP26 SDK 原有文件的情况下，用自制 CH570 替换 AICE。已用官方 ICEman 和 `mv_download_v3.12.exe` 在独立工作目录中完成 BP26 双核烧录、全量读回和启动验证。原 SDK 项目入口的兼容性仍需在原配置下验证。
+
 ## 当前实现和验证
 
 - Windows 已实测首版枚举为 1CFC:0000，libusb-win32 驱动正常启动。端点为 0x81 中断 IN、0x02 Bulk OUT、0x83 Bulk IN。
@@ -18,10 +22,26 @@ CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工�
 - 用自制探针已抓到 ICEman 的首条查询 50 00 01，表示读取适配器硬件版本。新版编译的应答为 50 00 00 02 00 02，其中 0x00020002 来自原装 AICE 日志，已实测从 Bulk IN 读回该应答，ICEman 随后发送 50 00 03（读取固件版本）。固件和 FPGA 版本查询现已实现。
 - 调试诊断可用 USB vendor IN 请求 0x5A 读取首个 Bulk OUT，或用 0x5B 读取首条未实现请求。bmRequestType 为 0xC0，wValue 和 wIndex 为 0，wLength 为 65。首字节是载荷长度，其后是原始请求，USB 总线复位清除记录。
 - 新版已移植软件进入 HID Boot 命令。主机向 0x02 发送 80 42 4F 4F 54 01，探针在 0x83 返回 80 00，传输完成后设置 Bootloader 标记并软复位。已实际通过 upgrade_CH570.bat 验证软件跳转、写入 APP 和在原 USB 端口重新枚举。
-- CH570 在 PA2（D6 时钟）和 PA3（D4 双向数据）上探测 BP26。未连接时约每 351 ms 探测一次，LED 亮。成功读取 ID `0x1000063D` 后 LED 熄灭，约每 800 ms 复查一次。
+- CH570 在 PA2（D6 时钟）和 PA3（D4 双向数据）上探测 BP26。未连接时约每 351 ms 探测一次，PA7 LED 常亮。成功读取 ID `0x1000063D` 后，空闲 LED 熄灭并约每 800 ms 复查。总线读写期间以 100 ms 为半周期闪烁，最后一次传输后 150 ms 回到空闲状态。
 - USB Bulk 命令 `00 0F 00` 会立即在板端重新扫描，通过 `0x83` 返回 6 字节。接板时实测返回 `00 00 10 00 06 3D`，与原装 AICE 的直连回包一致。空链按 OpenOCD 的 `0xFF` 计数标记返回。
 - 2026-11-28 在同一轮测试中连续发送五次扫描命令，USB 和 24 MHz D4/D6 录波均读到相同的 ID。数据保存在 `build/log/ch570-native-scan-20261128-192126/`。ICEman 完整初始化还需适配器控制与目标 EDM 访问。
 - 默认构建精简至 11,868 字节，静态 RAM 占用 10,304 字节。精简版接板复测了五次 USB 扫描、五次自动扫描以及软件跳转 HID Boot。波形和 USB 日志保存在 `build/log/ch570-slim-20261128-192751/`。
+- USB 中断处理从 Flash 执行，USB DMA 缓冲和 SDP 时序代码放在 RAM。默认版静态 RAM 占用 8,148 字节，剩余 4,140 字节由栈和后续缓冲使用。新版通过 USB 连续收发、自动读 ID 和 HID Boot 升级复测，日志保存在 `build/log/ch570-usb-in-flash-20261128-193645/`。
+- ICEman v323 已通过 `50 00 3B` 和三条适配器配置写入。批处理容量报告 0 words。两线接口收到 `51 00 01 00 00 00 02` 后重新激活并扫描目标，录波验证读出 `0x1000063D`。ICEman 接下来停在 `28 00 00 02 00 00 00 04`（写 `EDM_CMDR`），由 `0x5B` 回读确认。日志保存在 `build/log/ch570-iceman-adapter-init-20261128-194034/`。
+- ICEman v323 的三次 `EDM_CMDR` 写入 `4`、`0`、`5` 均已通过。CH570 只有在板端回读匹配时才应答成功。随后从 BP26 读到 `EDM_CTL = 0x80000040`、`DBGER = 0x10000005`，与原装 ICEman 同阶段日志一致。当前首条未实现请求为自动时钟扫描 `51 00 00 00 00 00 10`。实测日志和 24 MHz 录波见 `build/log/ch570-iceman-edm-init-20261128-194947/`。
+- ICEman v323 已通过时钟初始化并识别到一个核心 `0x1000063D`。CH570 使用单一 SDP 时序，自动时钟请求会实扫一次，协议档位为 `0x0A`。CH570 的实际 ID 回包是 6 字节，ICEman 调试日志显示的长度仍是 `0x42`。复位停核阶段已实现 `DBGER` 清除，录波解出写入 `0x1F`、读回 `0x10000000`。当前首条未实现命令为 `29 00 00 38 80 00 00 40`（写 `EDM_CTL`）。实测日志和录波见 `build/log/ch570-iceman-scan-and-dbger-20261128-195454/`。
+- 已实现 ICEman 复位停核所需的 `EDM_CTL`、`DIMBR`、`ACC_CTL`、`EDMSW`、DTR 和 DIM 访问。实测 ICEman 报告 `halted`，在 BP26 SRAM `0x20004000` 写入 `0xA55A5AA5` 后读回一致，验证相邻字保持 `0x000000F0`，随后恢复原值 `0x00090000` 并通过 `resume` 确认状态为 `running`。实测日志见 `build/log/ch570-iceman-ram-and-resume-20261128-201414/`。本轮未烧录 BP26 Flash。
+- SDK 烧录客户端经自制 CH570 已通过 `DIMIR`、`BPC0–BPC3` 初始化并切到总线模式。第一条总线读是 `26 00 00 00 01 00 0D 4E`，字地址对应 `0x04003538`。原装 AICE 两次返回 `0x060200B6`，另有六次 SRAM 读取。八次 USB 返回值均与 D4/D6 解码一致，录波和收发记录位于 `build/log/bp26-stock-readmem-w-20261128-202428/`。
+- 自制 CH570 的 `0x26` 在同一块 BP26 上复测八次，两个地址字段、板端数据和 USB 返回值均与原装一致。首个 TCKC 上升沿到本帧第 434 个上升沿，原装为 140–155 µs，自制约 202 µs。ICEman 的 `nds mem_access bus` 和 `mdw` 也读回相同值，随后 `resume` 为 `running`。记录位于 `build/log/bp26-ch570-readmem-w-20261128-202810/` 和 `build/log/ch570-iceman-bus-word-read-20261128-202841/`。默认版占用 8,440 字节静态 RAM。
+- 已实现 `0x2E` 总线字写入。原装和自制 CH570 各执行六次 SRAM 写入，写入数据、三个地址字段和 USB 应答均通过实测。`0x20004000` 恢复为 `0x00090000`，相邻字 `0x20004004` 仍为 `0x000000F0`。ICEman 总线模式的 `mww`、`mdw` 和 `resume` 也通过。录波和控制台见 `build/log/bp26-stock-write-mem-word-20261128-203136/`、`build/log/bp26-ch570-write-mem-word-20261128-203445/` 和 `build/log/bp26-ch570-iceman-bus-write-20261128-203520/`。本批验证只写了 BP26 的 SRAM。默认固件为 18,508 字节，静态 RAM 仍为 8,440 字节。
+- `mv_download_v3.12.exe` 的 B6 实测中，带 `--verify-only` 仍执行了擦除和写入。原装 AICE 识别 Flash ID `0x0016701C`，日志记录将历史 `Custom.bin` 写入 `0x0` 至 `0x1035F`，随后 ICEman 显示核心已恢复运行。原始调用和日志位于 `build/log/bp26-original-flash-verify-20261128-202350/`。总线读回验证直接发送 `0x26`，不调用该烧录程序。
+- 自制 CH570 已通过 `0x26` 和 `0x2E` 访问 BP26 的 SPI Flash 控制器（`0x40037000`）。实测 `0x9F` 返回 JEDEC ID `0x16701C`，`0x0B` 从 Flash 读回 `0x0–0x1035F` 共 66,400 字节。SDK 烧录器在 `0xA4` 填长度和校验和，在 `0xBC` 填代码 CRC16。按 SDK 算法计算这两个字段后，物理 Flash 读回、映射区读回和镜像逐字节一致。SPI 控制器已恢复，ICEman 显示 `running`。记录见 `build/log/bp26-ch570-flash-jedec-fshc-20261128-204328/` 和 `build/log/bp26-ch570-flash-physical-readback-20261128-204541/sdk-verified.txt`。本轮 SPI 指令为只读。
+- 首次实烧前已通过自制 CH570 备份 `0x00000–0x10FFF` 共 17 个 4 KiB 扇区。镜像的 66,400 字节与前次物理读回一致，最后一个扇区独立复读一致。历史 `Custom.bin` 加上 SDK 头部字段后与当前镜像一致，镜像尾部到扇区结尾的 3,232 字节为 `0xFF`。状态寄存器 `0x05` 返回 `0x00`。备份、SHA-256 和干跑计划位于 `build/log/bp26-ch570-preburn-sector-backup-20261128-205012/`。
+- USB 支持在一份 Bulk OUT 中合并多个 `0x26` 和 `0x2E`，按顺序执行并应答。实测 64 字节读回、60 字节写入及混合读写均通过，SRAM 原值已恢复。记录见 `build/log/bp26-ch570-packed-word-sram-20261128-211100/`。新版默认固件静态 RAM 为 8,552 字节。
+- 自制 CH570 已通过直接访问 BP26 SPI 控制器，烧录 `Demo_GTCRN_USB` 的 Core1 至 `0x0`。17 个扇区的擦除、写入和读回比对均通过。Core2 在 `0x20000` 的 173,600 字节与新构建产物逐字节一致。复位后 Windows 识别到 `mvsilicon B6 usb audio`，共享区报告 Core2 以 336 MHz 运行，`fault=0`，音频帧完成计数递增。烧录记录见 `build/log/bp26-gtcrn-usb-direct-program-20261128-211252/`，运行记录见 `build/log/bp26-gtcrn-usb-runtime-20261128-211550/`。
+- 已补齐 `SBAR`、`fastin`、`fastout` 和跨 64 字节 USB 包的总线命令重组。一次批量读写最多 256 个字，支持递增和固定地址。实测 1,032 字节的 OUT 请求、1,028 字节的 IN 应答及跨包拆分的普通总线写，20 个 SRAM 原值已恢复。默认固件静态 RAM 为 9,544 字节。记录见 `build/log/bp26-ch570-fast-and-cross-packet-sram-20261128-212950/`。
+- 官方 `mv_download_v3.12.exe` 经自制 CH570 烧完 `Demo_GTCRN_USB` 双核，随后从 SPI Flash 独立读回。Core2 在 `0x20000` 的 173,600 字节，以及 Core1 在 `0x0` 的 66,240 字节，均为零字节差异。复位后的共享区报告 Core2 为 336 MHz，`fault=0`，音频帧完成计数递增。记录见 `build/log/bp26-gtcrn-usb-sdk-cross-packet-burn-20261128-212958/` 和 `build/log/bp26-gtcrn-usb-sdk-readback-20261128-213156/verified.txt`。
+- 此前一次 `make.cmd flash PROJECT=Demo_GTCRN_USB` 成功是在临时适配了本机 SDK 脚本和 ICEman 选择配置的情况下取得的。这些 SDK 改动已撤回，原测试记录已归档在 `build/log/sdk-rollback-evidence-20261128-214219/`。
 
 ## 2026-11-16 版本查询验证
 
@@ -64,11 +84,11 @@ CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工�
 | 时钟和扫描 | 51 00 00 00 00 00 10 后查询 50 00 00，设置 51 00 00 00 00 00 0A 后再次查询。两次读回 50 00 00 00 00 3A。接着是 51 00 07 00 00 01 F4 和扫描请求 00 0F 00。扫描响应长 66 字节，开头为 00 00 10 00 06 3D 00 05；ICEman 解码为一个目标，ID 0x1000063D，报告 JTAG 频率 12 MHz。 |
 | 停核和恢复 | 扫描后还有 EDM（片上调试模块）读写及多个命令合包传输。ICEman 报告 hardware reset-and-hold success，控制台显示 halted。resume 后目标状态变为 running。 |
 
-当前 CH570 已验证到 50 00 04，第一条未处理的是 50 00 3B。下一阶段可以按下面的记录一次实现并验证 3B 与适配器侧的控制命令。要真正读 BP26 ID，仍需采集原装探针的目标侧两线时序，并在 CH570 上实现相应的目标访问。附录里的扫描和寄存器应答是本次原装实测参考，不能写死当作自制探针读到的结果。
+以下记录用于对照 ICEman 初始化顺序和原装探针返回的 EDM 寄存器值。最新 CH570 实测进度见上方「当前实现和验证」。
 
 ### 日志和按序收发记录
 
-原始日志目录为 C:/Users/Administrator/Desktop/bp26/software/MVsB6_Base_SDK_V1.0.5/MVsB6_Base_SDK/devtools/burn/logs/aice-original-trace-20261117-000320。其中 iceman_debug0.log 记录初始探针连接和扫描，iceman_debug1.log 记录随后目标初始化、恢复运行和退出；session.txt 保存控制台。以下一行是一笔 Bulk OUT 和随后在日志中对应的 Bulk IN。记录的是 ICEman 日志中的逻辑传输，66 字节应答等跨包传输仍保留为一笔。
+原始日志目录为 C:/Users/Administrator/Desktop/bp26/software/MVsB6_Base_SDK_V1.0.5/MVsB6_Base_SDK/devtools/burn/logs/aice-original-trace-20261117-000320。其中 iceman_debug0.log 记录初始探针连接和扫描，iceman_debug1.log 记录随后目标初始化、恢复运行和退出，session.txt 保存控制台。每行保留 ICEman 日志中的一对 Bulk OUT 和 Bulk IN。扫描行包含 ICEman 打印的 66 字节缓冲内容，直连 USB 实测的有效回包为 6 字节。
 
 <details>
 <summary>展开 156 组 USB Bulk 请求与应答</summary>
@@ -271,6 +291,7 @@ CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工�
 ### 从两线波形读出 BP26 ID
 
 - 连续三轮交错发送适配器硬件版本查询 50 00 01、扫描 00 0F 00、目标 DBGER 读 20 00 00 03、目标 EDM_CTL 读 21 00 00 38。版本查询没有对应的 D4 活动。扫描有 386 个 D4 跳变、窗口内 1464 个 D6 跳变。DBGER 和 EDM_CTL 的窗口内 D6 跳变数分别为 510 和 802，USB 应答分别是 8 字节。原始文件为 Base SDK 的 devtools/burn/logs/aice-command-compare-20261117-004437/scan.sr 和同目录 direct-scan.log。
+- 原装 EDM 波形中，以 D4 首次跳变后的首个 D6 上升沿为 0，按每三个时钟采一位、低位先行，可在上升沿 151 和 279 处解出两份 `EDM_CTL`，七轮均与 USB 一致。`DBGER` 从上升沿 142 解码，七轮中六轮与 USB 一致。冷启动的三条 `EDM_CMDR` 写入各有 255 个上升沿，分别在上升沿 21 和 142 解出写入值 `4`、`0`、`5`。这些位置用于后续对照目标侧驱动方向和换向时序。
 - Andes 官网将 AICE-MINI 两线接口称为 SDP。安装包文档 doc/Andes_ICE_Management_Software_UM067_V3.0.pdf 的印刷页 20 用 TMSC 和 TCKC 表示数据、时钟。Andes nds-openocd 的 FTDI SDP 代码将 JTAG 读数据按三个时钟一组处理，因而尝试在 D6 上升沿对 D4 按三相取样。来源见 https://www.andestech.com/en/products-solutions/andeshape-platforms/aice-mini/ 和 https://github.com/andestech/nds-openocd/blob/ast-v5_4_0-branch/src/jtag/drivers/ftdi.c 。
 - 在独立扫描的 732 个 D6 上升沿中，以 D4 首个跳变为窗口起点，从零基索引 514 和 637 取各 32 位，每三沿取一位，低位先传。两个字段均从波形解出 0x1000063D。tools/decode_sdp_scan.py 直接取固定位置，不搜索预置 ID。以四份采集验证，共 20 次成功，覆盖 16 MHz 和 24 MHz 采样。
 - 该提取规则只适用于当前捕获的独立扫描窗口。尚未验证完整 SDP 初始化、主机和目标的驱动方向切换、目标寄存器读写帧，以及 CH570 主动扫描。原装 AICE、D4/D6 接线和 CH570 固件保持现状，本轮未擦写 BP26 Flash。

@@ -1,5 +1,6 @@
 #include <string.h>
 #include "fsusb.h"
+#include "sdp_dim_profiles.h"
 #include "../usb_bootloader/boot_config.h"
 
 #ifndef AICE_ENABLE_DIAGNOSTICS
@@ -12,33 +13,88 @@ static uint8_t first_packet[65];
 static uint8_t capture[65];
 static uint8_t first_unhandled[65];
 
-/* Control query values verified against the original AndeShape AICE.
- * Send six bytes per reply. The last two bytes keep each USB DMA row aligned. */
+enum ControlReply {
+    CTRL_IDLE, CTRL_HARDWARE, CTRL_FPGA, CTRL_FIRMWARE, CTRL_PIN_STATUS,
+    CTRL_BATCH_INFO, CTRL_BATCH_BUF5, CTRL_ICE_STATE, CTRL_WRITE_ACK,
+    CTRL_RESYNC, CTRL_CLOCK_SCAN, CTRL_SET_PIN_STATUS,
+};
+
+enum { AICE_CLOCK_PROFILE = 0x0a, AICE_CLOCK_AUTO = 0x10, AICE_TIMEOUT_MS = 500 };
+
+/* DMA needs each row aligned. Control reads use six bytes and writes use two. */
 static uint8_t control_replies[][8] __attribute__((aligned(4))) = {
     {0x50, 0, 0, 2, 0, 2}, // 1: hardware
     {0x50, 0, 0, 0, 0, 0}, // 2: FPGA
     {0x50, 0, 0, 0, 0, 0}, // 3: firmware
     {0x50, 0, 0xc0, 0, 0, 5}, // 4: hardware information
     {0x50, 0, 0, 2, 0, 1}, // 0x22: batch buffer information
+    {0x50, 0, 0, 2, 0, 0}, // 0x3b: batch buffer 5 exposes zero words until implemented
+    {0x50, 0, 0, 0, 0, 0x30 | AICE_CLOCK_PROFILE}, // 0: ICE state
+    {0x51, 0},
 };
 static volatile uint8_t control_pending;
+static volatile uint8_t pending_pin_status;
 static const uint8_t sdp_probe_request[] = {0x80, 'S', 'D', 'P'};
 static volatile uint8_t sdp_probe_mode;
 static unsigned sdp_sample_early;
 static unsigned sdp_delay_cycles;
 static unsigned sdp_turnaround_cycles;
-static uint8_t target_probe_reply[10] __attribute__((aligned(4)));
-enum ProbeRequest { PROBE_IDLE, PROBE_ANDES_SDP, PROBE_AICE_SCAN };
+static uint8_t target_probe_reply[64] __attribute__((aligned(4)));
+enum ProbeRequest {
+    PROBE_IDLE, PROBE_ANDES_SDP, PROBE_AICE_SCAN, PROBE_READ_EDMSR, PROBE_READ_MISC,
+    PROBE_WRITE_MISC, PROBE_WRITE_EDMSR, PROBE_READ_DTR, PROBE_READ_EDMSW_DTR,
+    PROBE_EXECUTE_DIM, PROBE_WRITE_DTR, PROBE_WRITE_DTR_EDMSW,
+    PROBE_MEMORY_WORDS, PROBE_FAST_READ, PROBE_FAST_WRITE,
+};
 static volatile enum ProbeRequest target_probe_pending;
 static volatile uint8_t target_probe_length;
+static volatile uint32_t edm_write_value;
+static volatile uint32_t edm_dim_words[4];
+static volatile uint8_t edm_address;
+enum { FAST_HEADER_SIZE = 8, FAST_MAX_WORDS = 256, USB_BULK_PACKET_SIZE = 64 };
+static uint8_t memory_requests[FAST_HEADER_SIZE + FAST_MAX_WORDS * 4];
+static uint16_t memory_request_length;
+static uint16_t memory_reply_size;
+static uint16_t memory_reply_offset;
+static volatile uint32_t memory_receive_tick;
+static volatile uint8_t memory_receive_open;
+static uint16_t fast_write_request_size;
+static uint16_t fast_read_words_left;
+static uint16_t fast_read_word_count;
+static uint32_t bus_address;
+static uint8_t bus_address_valid;
+
+enum { EDM_LAST_BPC = 0x07, EDM_CFG = 0x28, EDM_SW = 0x30, EDM_CTL = 0x38,
+       EDM_DIMBR = 0x50, EDM_TECR0 = 0x70 };
+enum { EDM_MISC_DIMIR = 0, EDM_MISC_SBAR = 1, EDM_MISC_CMDR = 2,
+       EDM_MISC_DBGER = 3, EDM_MISC_ACC_CTL = 4 };
 static uint32_t sdp_setup_readback;
 static uint32_t last_target_poll;
 static volatile uint32_t target_poll_interval;
 static uint32_t profiled_scan_start;
+enum TransferLedState { TRANSFER_LED_IDLE, TRANSFER_LED_ON, TRANSFER_LED_OFF };
+static volatile uint8_t transfer_led_state;
+static uint32_t last_transfer_tick;
+static uint32_t transfer_led_tick;
 
 #define BP26_IDCODE 0x1000063dU
 #define SDP_DISCONNECTED_POLL_TICKS (350847U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000000U))
 #define SDP_CONNECTED_POLL_TICKS (80U * (FUNCONF_SYSTEM_CORE_CLOCK / 100U))
+#define TRANSFER_LED_HALF_PERIOD (100U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
+#define TRANSFER_LED_IDLE_TIMEOUT (150U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
+#define MEMORY_PACK_IDLE_TICKS (4U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
+
+static uint32_t read_be32(const uint8_t *data)
+{
+    return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+           ((uint32_t)data[2] << 8) | data[3];
+}
+
+static void write_be32(uint8_t *data, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        data[i] = (uint8_t)(value >> (24 - 8 * i));
+}
 
 /* PA2 is TCKC. PA3 is bidirectional TMSC. */
 static inline __attribute__((always_inline)) void sdp_drive_pins(unsigned level)
@@ -847,6 +903,201 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_rotated(
         sdp_setup_readback |= (uint32_t)samples[skip + i] << i;
 }
 
+
+/* The profile bytes describe host timing and GPIO direction from the original
+ * SDP captures. Bits 1:0 drive low, drive high, or release TMSC. The upper
+ * six bits are TCKC high time in 24 MHz capture samples.
+ * Response fields are sampled from the released GPIO during the transfer. */
+static const uint8_t edm_ctl_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x09, 0x0d, 0x0c, 0x4c, 0x08, 0x08, 0x1e, 0x05, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x05, 0x50,
+    0x0d, 0x48, 0x09, 0x08, 0x50, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08,
+    0x08, 0x1a, 0x08, 0x04, 0x4a, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x05, 0x08,
+    0x1e, 0x05, 0x08, 0x22, 0x09, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x09, 0x09, 0x4c,
+    0x09, 0xc8, 0x09, 0x08, 0x50, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08,
+    0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08,
+    0x08, 0x1a, 0x08, 0x04, 0x4a, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x05, 0x08,
+    0x1e, 0x05, 0x08, 0x22, 0x09, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x05, 0x50,
+    0x09, 0x3c, 0x09, 0x08, 0x4c, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08,
+    0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08,
+    0x08, 0x1a, 0x04, 0x04, 0x4e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x09, 0x08,
+    0x1e, 0x05, 0x08, 0x1e, 0x09, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x09, 0x4e,
+    0x09,
+};
+
+static const uint8_t edm_dbger_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x0d, 0x09, 0x08, 0x4c, 0x05, 0x08, 0x22, 0x08, 0x04, 0x22, 0x09, 0x08, 0x1e, 0x04, 0x09, 0x55,
+    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
+    0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x08,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x08, 0x4a, 0x05, 0x08, 0x1e, 0x05, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x04, 0x22, 0x09, 0x05, 0x50, 0x09, 0xc8, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08,
+    0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
+    0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x08, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x4a, 0x09, 0x08, 0x22, 0x09,
+    0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x22, 0x08, 0x08, 0x22, 0x08, 0x09, 0x4e, 0x09,
+};
+
+static const uint8_t edm_cmdr_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x09, 0x09, 0x08, 0x48, 0x05, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x09, 0x04, 0x1e, 0x04, 0x09, 0x50,
+    0x0d, 0x48, 0x0d, 0x0c, 0x50, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x04, 0x4a, 0x04, 0x08, 0x1e, 0x05, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x05, 0x08, 0x22, 0x09, 0x09, 0x4c, 0x09, 0xc8, 0x09, 0x08, 0x50, 0x08, 0x08, 0x1a, 0x08,
+    0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x4a, 0x04, 0x08, 0x22, 0x09,
+    0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x05, 0x08, 0x22, 0x08, 0x05, 0x52, 0x09,
+};
+
+static const uint8_t edm_dtr_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x0d, 0x09, 0x08, 0x48, 0x05, 0x08, 0x22, 0x09, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x09, 0x54,
+    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
+    0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x4e, 0x08, 0x04, 0x22, 0x09, 0x05, 0x50, 0x09, 0xc8, 0x0d, 0x0c, 0x50,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08,
+    0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x4a,
+    0x08, 0x04, 0x22, 0x08, 0x05, 0x4c, 0x09, 0x3c, 0x09, 0x08, 0x50, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
+    0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x4a, 0x04, 0x08, 0x1e, 0x08, 0x09,
+    0x4e, 0x09,
+};
+
+// Stock SDP word read. It returns the previous bus data, issues the address,
+// then shifts out the requested data before repeating the same address.
+static const uint8_t sdp_read_mem_word_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x09, 0x09, 0x08, 0x4c, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09, 0x08, 0x1d, 0x04, 0x09, 0x54,
+    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
+    0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08,
+    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22,
+    0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
+    0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08,
+    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22,
+    0x08, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
+    0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0x28, 0x0c, 0x0c, 0x08, 0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x0c,
+    0x0c, 0xc4, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x08, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
+    0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
+    0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
+    0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04,
+    0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22,
+    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08,
+    0x08, 0x1e, 0x04, 0x09, 0x4d, 0x0d, 0x2c, 0x0c, 0x0c, 0x08, 0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x08,
+    0x0c, 0x90,
+};
+
+// Stock SDP word write. The three address fields use the same word address.
+// Only the first field has the write bit set.
+static const uint8_t sdp_write_mem_word_profile[] __attribute__((section(".rodata.aice_edm"))) = {
+    0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09, 0x08, 0x1d, 0x04, 0x09, 0x54,
+    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04,
+    0x1a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
+    0x08, 0x08, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
+    0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22,
+    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x09,
+    0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0xe0, 0x09, 0x08, 0x4c, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
+    0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
+    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x4a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22,
+    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
+    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
+    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22,
+    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08,
+    0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
+    0x1e, 0x04, 0x08, 0x1e, 0x05, 0x08, 0x22, 0x08, 0x05, 0x52, 0x09, 0x94, 0x0d, 0x0c, 0x50, 0x04,
+    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
+    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e,
+    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08,
+    0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
+    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
+    0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x4a, 0x04,
+    0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
+    0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
+    0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08,
+    0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
+    0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
+    0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x09, 0x04, 0x22, 0x08, 0x05, 0x4e, 0x09,
+    0x78, 0x48, 0x18,
+};
+
+static void __attribute__((noinline, section(".highcode"))) sdp_shift_edm(
+    const uint8_t *pulses, unsigned count, unsigned first_bit, unsigned second_bit,
+    uint32_t results[2])
+{
+    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
+    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    uint32_t first = 0;
+    uint32_t second = 0;
+    R32_PA_OUT = port;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t pulse = pulses[i];
+        const uint32_t bit = sdp_rotated_pulse(port, driven, pulse & 3U, pulse & ~3U);
+        if (i - first_bit < 96 && (i - first_bit) % 3 == 0)
+            first = (first >> 1) | (bit << 31);
+        if (i - second_bit < 96 && (i - second_bit) % 3 == 0)
+            second = (second >> 1) | (bit << 31);
+    }
+    results[0] = first;
+    results[1] = second;
+}
+
 static uint8_t __attribute__((noinline, section(".highcode"))) sdp_send_stock_preamble(
     uint32_t port, uint32_t driven, unsigned direct)
 {
@@ -1183,10 +1434,391 @@ static uint32_t scan_bp26(void)
         sdp_empty_probe_tail(profiled_scan_start);
 
     const unsigned connected = id == BP26_IDCODE;
-    funDigitalWrite(BOOT_LED_PIN, !connected);
+    if (!connected)
+        bus_address_valid = 0;
+    if (!connected || !was_connected) {
+        transfer_led_state = TRANSFER_LED_IDLE;
+        funDigitalWrite(BOOT_LED_PIN, !connected);
+    }
     target_poll_interval = connected ? SDP_CONNECTED_POLL_TICKS : SDP_DISCONNECTED_POLL_TICKS;
     last_target_poll = profiled_scan_start;
     return connected ? id : 0;
+}
+
+static void sdp_exchange_edmsr(uint8_t *pulses, unsigned address, unsigned write,
+                               uint32_t value, uint32_t results[2])
+{
+    enum { write_data_bit = 21, first_header = 117, header_period = 128 };
+    memcpy(pulses, edm_ctl_profile, sizeof(edm_ctl_profile));
+    // Each of the three headers carries the seven-bit register address and write bit.
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *header = pulses + first_header + i * header_period;
+        for (unsigned bit = 0; bit < 7; ++bit)
+            header[3 * bit] = (header[3 * bit] & ~1U) | ((address >> bit) & 1U);
+        header[21] |= write;
+    }
+    if (write) {
+        for (unsigned bit = 0; bit < 32; ++bit)
+            pulses[write_data_bit + 3 * bit] |= (value >> bit) & 1U;
+    }
+    sdp_shift_edm(pulses, sizeof(edm_ctl_profile), write ? write_data_bit : 151, 279, results);
+    sdp_drive_pins(0);
+}
+
+static void note_target_transfer(void)
+{
+    last_transfer_tick = SysTick->CNTL;
+    if (transfer_led_state == TRANSFER_LED_IDLE) {
+        transfer_led_tick = last_transfer_tick;
+        transfer_led_state = TRANSFER_LED_ON;
+        funDigitalWrite(BOOT_LED_PIN, 1);
+    }
+}
+
+static void update_transfer_led(uint32_t now)
+{
+    if (transfer_led_state == TRANSFER_LED_IDLE)
+        return;
+
+    if (now - last_transfer_tick >= TRANSFER_LED_IDLE_TIMEOUT) {
+        transfer_led_state = TRANSFER_LED_IDLE;
+        funDigitalWrite(BOOT_LED_PIN, 0);
+    } else if (now - transfer_led_tick >= TRANSFER_LED_HALF_PERIOD) {
+        transfer_led_tick = now;
+        transfer_led_state = transfer_led_state == TRANSFER_LED_ON ? TRANSFER_LED_OFF : TRANSFER_LED_ON;
+        funDigitalWrite(BOOT_LED_PIN, transfer_led_state == TRANSFER_LED_ON);
+    }
+}
+
+static uint8_t probe_read_mem_word(uint32_t word_address, uint8_t *reply)
+{
+    if (target_poll_interval != SDP_CONNECTED_POLL_TICKS && scan_bp26() == 0)
+        return 0;
+    note_target_transfer();
+
+    enum { first_address_bit = 117, second_address_bit = 325, read_data_bit = 231 };
+    uint8_t pulses[sizeof(sdp_read_mem_word_profile)];
+    uint32_t results[2];
+    memcpy(pulses, sdp_read_mem_word_profile, sizeof(pulses));
+    for (unsigned i = 0; i < 30; ++i) {
+        const unsigned bit = (word_address >> i) & 1U;
+        pulses[first_address_bit + 3 * i] |= bit;
+        pulses[second_address_bit + 3 * i] |= bit;
+    }
+    sdp_shift_edm(pulses, sizeof(pulses), read_data_bit, sizeof(pulses), results);
+    sdp_drive_pins(0);
+    last_target_poll = SysTick->CNTL;
+    write_be32(reply, 0x26000000U);
+    write_be32(reply + 4, results[0]);
+    return 8;
+}
+
+static uint8_t probe_write_mem_word(uint32_t word_address, uint32_t value, uint8_t *reply)
+{
+    if (target_poll_interval != SDP_CONNECTED_POLL_TICKS && scan_bp26() == 0)
+        return 0;
+    note_target_transfer();
+
+    enum { data_bit = 21, first_address_bit = 117, second_address_bit = 314,
+           third_address_bit = 511, address_echo_bit = 510 };
+    uint8_t pulses[sizeof(sdp_write_mem_word_profile)];
+    uint32_t results[2];
+    memcpy(pulses, sdp_write_mem_word_profile, sizeof(pulses));
+    for (unsigned i = 0; i < 32; ++i)
+        pulses[data_bit + 3 * i] |= (value >> i) & 1U;
+    for (unsigned i = 0; i < 30; ++i) {
+        const unsigned bit = (word_address >> i) & 1U;
+        pulses[first_address_bit + 3 * i] |= bit;
+        pulses[second_address_bit + 3 * i] |= bit;
+        pulses[third_address_bit + 3 * i] |= bit;
+    }
+    sdp_shift_edm(pulses, sizeof(pulses), sizeof(pulses), address_echo_bit, results);
+    sdp_drive_pins(0);
+    last_target_poll = SysTick->CNTL;
+    // The first echo bit can still carry the previous TDO phase.
+    const uint32_t expected = 0x40000000U | word_address;
+    write_be32(reply, ((results[1] ^ expected) & ~1U) ? 0xff000000U : 0x2e000000U);
+    return 4;
+}
+
+static unsigned memory_word_request_size(const uint8_t *data, unsigned remaining)
+{
+    if (remaining < 8 || (data[1] | data[2]) != 0)
+        return 0;
+    if (data[0] == 0x28 && data[3] == EDM_MISC_SBAR)
+        return 8;
+    if (data[3] != 0 || data[4] >= 0x40)
+        return 0;
+    if (data[0] == 0x26)
+        return 8;
+    return data[0] == 0x2e && remaining >= 12 ? 12 : 0;
+}
+
+static unsigned valid_memory_requests(const uint8_t *data, unsigned length)
+{
+    for (unsigned offset = 0; offset < length;) {
+        const unsigned size = memory_word_request_size(data + offset, length - offset);
+        if (!size)
+            return 0;
+        offset += size;
+    }
+    return 1;
+}
+
+static uint8_t probe_edm(enum ProbeRequest request, unsigned address, uint32_t value, uint8_t *reply);
+
+static unsigned execute_memory_words(void)
+{
+    unsigned reply_length = 0;
+    for (unsigned offset = 0; offset < memory_request_length;) {
+        const uint8_t *request = memory_requests + offset;
+        uint8_t reply[8];
+        const uint32_t address = read_be32(request + 4);
+        uint8_t count;
+        if (request[0] == 0x26) {
+            count = probe_read_mem_word(address, reply);
+            offset += 8;
+        } else if (request[0] == 0x28) {
+            count = probe_edm(PROBE_WRITE_MISC, EDM_MISC_SBAR, address, reply);
+            offset += 8;
+        } else {
+            count = probe_write_mem_word(address, read_be32(request + 8), reply);
+            offset += 12;
+        }
+        if (!count)
+            break;
+        // Each reply is no larger than the request just executed.
+        memcpy(memory_requests + reply_length, reply, count);
+        reply_length += count;
+        if (reply[0] == 0xff)
+            break;
+    }
+    return reply_length;
+}
+
+static uint8_t probe_memory_words(void)
+{
+    if (!memory_reply_size)
+        memory_reply_size = (uint16_t)execute_memory_words();
+
+    unsigned length = memory_reply_size - memory_reply_offset;
+    if (length > sizeof(target_probe_reply))
+        length = sizeof(target_probe_reply);
+    memcpy(target_probe_reply, memory_requests + memory_reply_offset, length);
+    memory_reply_offset += length;
+    return (uint8_t)length;
+}
+
+static unsigned fast_memory_address_valid(unsigned count, unsigned write)
+{
+    // SBAR bit 0 selects write, bit 1 holds the address for FIFO transfers.
+    return bus_address_valid && (bus_address & 1U) == write &&
+           ((bus_address & 2U) || (bus_address & ~3U) <= UINT32_MAX - (count - 1U) * 4U);
+}
+
+static void advance_bus_address(void)
+{
+    if (!(bus_address & 2U))
+        bus_address += 4;
+}
+
+static uint8_t probe_fast_memory_read(void)
+{
+    unsigned length = 0;
+    if (fast_read_words_left == fast_read_word_count) {
+        if (!fast_memory_address_valid(fast_read_word_count, 0)) {
+            fast_read_words_left = 0;
+            write_be32(target_probe_reply, 0xff000000U);
+            return 4;
+        }
+        write_be32(target_probe_reply, 0x27000000U | ((fast_read_word_count - 1U) << 8));
+        length = 4;
+    }
+
+    uint8_t word_reply[8];
+    while (fast_read_words_left && length < sizeof(target_probe_reply)) {
+        if (!probe_read_mem_word(bus_address >> 2, word_reply)) {
+            fast_read_words_left = 0;
+            write_be32(target_probe_reply, 0xff000000U);
+            return 4;
+        }
+        memcpy(target_probe_reply + length, word_reply + 4, 4);
+        length += 4;
+        --fast_read_words_left;
+        advance_bus_address();
+    }
+    return (uint8_t)length;
+}
+
+static uint8_t probe_fast_memory_write(void)
+{
+    const unsigned word_count = (memory_request_length - FAST_HEADER_SIZE) / 4;
+    uint8_t reply[4];
+    unsigned command = 0xff;
+    if (fast_memory_address_valid(word_count, 1)) {
+        for (unsigned offset = FAST_HEADER_SIZE; offset < memory_request_length; offset += 4) {
+            if (!probe_write_mem_word(bus_address >> 2, read_be32(memory_requests + offset), reply) ||
+                reply[0] != 0x2e)
+                goto finished;
+            advance_bus_address();
+        }
+        command = 0x2f;
+    }
+finished:
+    write_be32(target_probe_reply, command << 24);
+    return 4;
+}
+
+static uint8_t probe_edm(enum ProbeRequest request, unsigned address, uint32_t value, uint8_t *reply)
+{
+    if (target_poll_interval != SDP_CONNECTED_POLL_TICKS && scan_bp26() == 0)
+        return 0;
+
+    // Fast USB commands use the latched SBAR address with individual SDP word transfers.
+    if (address == EDM_MISC_SBAR) {
+        if (request == PROBE_WRITE_MISC) {
+            bus_address = value;
+            bus_address_valid = 1;
+            write_be32(reply, 0x28000000U);
+            return 4;
+        }
+        if (request == PROBE_READ_MISC) {
+            write_be32(reply, 0x20000000U);
+            write_be32(reply + 4, bus_address);
+            return 8;
+        }
+    }
+
+    enum { misc_write_bit = 21, misc_read_bit = 142 };
+    uint8_t pulses[sizeof(edm_ctl_profile)];
+    uint32_t results[2];
+    unsigned first_bit, second_bit, count;
+    uint8_t command;
+    const unsigned write = request == PROBE_WRITE_MISC || request == PROBE_WRITE_EDMSR ||
+                           request == PROBE_WRITE_DTR ||
+                           request == PROBE_WRITE_DTR_EDMSW;
+    unsigned valid;
+    if (request == PROBE_READ_DTR || request == PROBE_WRITE_DTR || request == PROBE_WRITE_DTR_EDMSW) {
+        command = write ? 0x2a : 0x22;
+        memcpy(pulses, edm_dtr_profile, sizeof(edm_dtr_profile));
+        if (write) {
+            pulses[117] |= 1;
+            pulses[224] |= 1;
+            pulses[331] |= 1;
+            for (unsigned i = 0; i < 32; ++i)
+                pulses[21 + 3 * i] |= (value >> i) & 1U;
+        }
+        sdp_shift_edm(pulses, sizeof(edm_dtr_profile), write ? 21 : 23, 130, results);
+        sdp_drive_pins(0);
+        if (write) {
+            const uint32_t written = results[0];
+            sdp_exchange_edmsr(pulses, EDM_SW, 0, 0, results);
+            valid = written == value && (results[1] & 2U);
+        } else {
+            // The first word is EDMSW. The second word is the core-to-host DTR.
+            valid = 1;
+        }
+    } else if (request == PROBE_READ_EDMSR || request == PROBE_WRITE_EDMSR) {
+        command = write ? 0x29 : 0x21;
+        sdp_exchange_edmsr(pulses, address, write, value, results);
+        if (write) {
+            const uint32_t written = results[0];
+            sdp_exchange_edmsr(pulses, address, 0, 0, results);
+            // On BP26 EDM_CTL[3:0] accept commands but read back as zero.
+            const uint32_t expected = address == EDM_CTL ? value & ~0x0fU : value;
+            valid = written == value && results[0] == expected && results[1] == expected;
+        } else {
+            valid = address == EDM_SW || results[0] == results[1];
+        }
+    } else {
+        if (request == PROBE_READ_MISC) {
+            memcpy(pulses, edm_dbger_profile, sizeof(edm_dbger_profile));
+            count = sizeof(edm_dbger_profile);
+            first_bit = 23;
+            second_bit = misc_read_bit;
+            command = 0x20;
+        } else {
+            memcpy(pulses, edm_cmdr_profile, sizeof(edm_cmdr_profile));
+            count = sizeof(edm_cmdr_profile);
+            first_bit = misc_write_bit;
+            second_bit = misc_read_bit;
+            command = 0x28;
+            if (address == EDM_MISC_DBGER && value == 0x1f)
+                pulses[15] |= 1;
+            for (unsigned i = 0; i < 32; ++i)
+                pulses[misc_write_bit + 3 * i] |= (value >> i) & 1U;
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned bit = (address >> i) & 1U;
+            pulses[117 + 3 * i] = (pulses[117 + 3 * i] & ~1U) | bit;
+            pulses[236 + 3 * i] = (pulses[236 + 3 * i] & ~1U) | bit;
+        }
+        sdp_shift_edm(pulses, count, first_bit, second_bit, results);
+        sdp_drive_pins(0);
+
+        // MISC writes shift out the data first and read the register after the update.
+        if (write && address == EDM_MISC_DBGER)
+            valid = results[0] == value && (results[1] & value) == 0;
+        else if (write)
+            valid = results[0] == value && results[1] == value;
+        else
+            valid = 1;
+    }
+    last_target_poll = SysTick->CNTL;
+    reply[0] = valid ? command : 0xff;
+    memset(reply + 1, 0, 3);
+    if (request == PROBE_WRITE_DTR_EDMSW) {
+        write_be32(reply + 4, 0x21000000U);
+        write_be32(reply + 8, results[1]);
+        return 12;
+    }
+    if (!write)
+        write_be32(reply + 4, results[1]);
+    return write ? 4 : 8;
+}
+
+static unsigned __attribute__((noinline)) sdp_program_dim(void)
+{
+    enum { first_data = 21, data_period = 107, last_data = first_data + 6 * data_period };
+    uint8_t pulses[sizeof(edm_dim_profile)];
+    uint32_t results[2];
+    uint32_t words[4];
+    for (unsigned i = 0; i < 4; ++i)
+        words[i] = edm_dim_words[i];
+    memcpy(pulses, edm_dim_profile, sizeof(pulses));
+    // The first instruction is sent once and the next three are sent in pairs.
+    for (unsigned group = 0; group < 7; ++group) {
+        const uint32_t word = words[(group + 1) / 2];
+        uint8_t *data = pulses + first_data + data_period * group;
+        for (unsigned i = 0; i < 32; ++i)
+            data[3 * i] = (data[3 * i] & ~1U) | ((word >> i) & 1U);
+    }
+    sdp_shift_edm(pulses, sizeof(pulses), first_data, last_data, results);
+    sdp_drive_pins(0);
+    return results[0] == words[0] && results[1] == words[3];
+}
+
+static uint8_t probe_execute_dim(void)
+{
+    uint8_t *reply = target_probe_reply;
+    memset(reply, 0, 20);
+    reply[0] = 0xff;
+    reply[2] = 3;
+    if ((target_poll_interval != SDP_CONNECTED_POLL_TICKS && scan_bp26() == 0) ||
+        !sdp_program_dim())
+        return 20;
+    reply[0] = 0x2b;
+    if (probe_edm(PROBE_WRITE_MISC, EDM_MISC_DBGER, 2, reply + 4) != 4 || reply[4] != 0x28)
+        return 20;
+    uint8_t pulses[sizeof(edm_exec_profile)];
+    uint32_t results[2];
+    memcpy(pulses, edm_exec_profile, sizeof(pulses));
+    sdp_shift_edm(pulses, sizeof(pulses), sizeof(pulses), sizeof(pulses), results);
+    sdp_drive_pins(0);
+    reply[8] = 0xff;
+    if (probe_edm(PROBE_READ_MISC, EDM_MISC_DBGER, 0, reply + 12) == 8 && (reply[19] & 2U))
+        reply[8] = 0x3e;
+    return 20;
 }
 
 /* The first cold stock scan has two ID reads in a single transaction. */
@@ -1456,10 +2088,17 @@ void aice_usb_reset(void)
 {
     first_packet[0] = 0;
     first_unhandled[0] = 0;
-    control_pending = 0;
+    control_pending = CTRL_IDLE;
+    control_replies[CTRL_PIN_STATUS - 1][5] = 0x05;
     boot_state = BOOT_IDLE;
     target_probe_pending = PROBE_IDLE;
     target_probe_length = 0;
+    memory_receive_open = 0;
+    fast_write_request_size = 0;
+    fast_read_words_left = 0;
+    bus_address = 0;
+    bus_address_valid = 0;
+    transfer_led_state = TRANSFER_LED_IDLE;
     sdp_release_pins();
     funDigitalWrite(BOOT_LED_PIN, 1);
     target_poll_interval = 0;
@@ -1477,6 +2116,65 @@ int HandleSetupCustom(struct _USBState *ctx, int code)
     return ctx->USBFS_SetupReqLen < length ? ctx->USBFS_SetupReqLen : length;
 }
 
+static void queue_fast_write_packet(const uint8_t *data, unsigned length)
+{
+    const unsigned remaining = fast_write_request_size - memory_request_length;
+    if (length > remaining || (length < USB_BULK_PACKET_SIZE && length != remaining)) {
+        fast_write_request_size = 0;
+        write_be32(target_probe_reply, 0xff000000U);
+        target_probe_length = 4;
+        return;
+    }
+    memcpy(memory_requests + memory_request_length, data, length);
+    memory_request_length += length;
+    if (memory_request_length == fast_write_request_size) {
+        fast_write_request_size = 0;
+        target_probe_pending = PROBE_FAST_WRITE;
+    }
+}
+
+static void remember_unhandled(const uint8_t *data, unsigned length)
+{
+    if (first_unhandled[0] == 0) {
+        if (length > USB_BULK_PACKET_SIZE)
+            length = USB_BULK_PACKET_SIZE;
+        memcpy(first_unhandled + 1, data, length);
+        first_unhandled[0] = (uint8_t)length;
+    }
+}
+
+static void finish_memory_pack(void)
+{
+    memory_receive_open = 0;
+    if (valid_memory_requests(memory_requests, memory_request_length)) {
+        memory_reply_offset = memory_reply_size = 0;
+        target_probe_pending = PROBE_MEMORY_WORDS;
+    } else {
+        remember_unhandled(memory_requests, memory_request_length);
+        write_be32(target_probe_reply, 0xff000000U);
+        target_probe_length = 4;
+    }
+}
+
+static void queue_memory_pack_packet(const uint8_t *data, unsigned length)
+{
+    if (memory_request_length + length > sizeof(memory_requests)) {
+        memory_receive_open = 0;
+        remember_unhandled(memory_requests, memory_request_length);
+        write_be32(target_probe_reply, 0xff000000U);
+        target_probe_length = 4;
+        return;
+    }
+    memcpy(memory_requests + memory_request_length, data, length);
+    memory_request_length += length;
+    if (length < USB_BULK_PACKET_SIZE)
+        finish_memory_pack();
+    else {
+        memory_receive_tick = SysTick->CNTL;
+        memory_receive_open = 1;
+    }
+}
+
 void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len)
 {
     (void)ctx;
@@ -1486,11 +2184,22 @@ void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len)
         UEP_CTRL_RX(2) ^= USBFS_UEP_R_TOG;
         return;
     }
-    if (len <= 0 || len > 64)
+    if (len < 0 || len > USB_BULK_PACKET_SIZE)
+        return;
+    if (memory_receive_open) {
+        queue_memory_pack_packet(data, (unsigned)len);
+        return;
+    }
+    if (len == 0)
         return;
     if (first_packet[0] == 0) {
         memcpy(first_packet + 1, data, (unsigned)len);
         first_packet[0] = (uint8_t)len;
+    }
+
+    if (fast_write_request_size) {
+        queue_fast_write_packet(data, (unsigned)len);
+        return;
     }
 
     if (len == sizeof(enter_boot_request) &&
@@ -1506,6 +2215,78 @@ void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len)
         return;
     }
 
+    if (data[0] == 0x26 || data[0] == 0x2e ||
+        (len > 8 && memcmp(data, "\x28\x00\x00\x01", 4) == 0)) {
+        if (boot_state == BOOT_IDLE && target_probe_pending == PROBE_IDLE && !target_probe_length) {
+            memory_request_length = 0;
+            queue_memory_pack_packet(data, (unsigned)len);
+        }
+        return;
+    }
+
+    if (len >= FAST_HEADER_SIZE && (data[0] == 0x27 || data[0] == 0x2f) &&
+        (data[1] | data[3]) == 0 && read_be32(data + 4) == 0) {
+        if (boot_state == BOOT_IDLE && target_probe_pending == PROBE_IDLE && !target_probe_length) {
+            const unsigned word_count = (unsigned)data[2] + 1;
+            if (data[0] == 0x27 && len == FAST_HEADER_SIZE) {
+                fast_read_words_left = fast_read_word_count = (uint16_t)word_count;
+                target_probe_pending = PROBE_FAST_READ;
+            } else if (data[0] == 0x2f) {
+                memory_request_length = 0;
+                fast_write_request_size = FAST_HEADER_SIZE + word_count * 4;
+                queue_fast_write_packet(data, (unsigned)len);
+            }
+        }
+        return;
+    }
+
+    enum ProbeRequest edm_request = PROBE_IDLE;
+    if (len == 40 && memcmp(data, "\x2b\x00\x03\x00", 4) == 0 &&
+        memcmp(data + 20, "\x28\x00\x00\x03\x00\x00\x00\x02"
+                          "\x3e\x00\x00\x00\x00\x00\x00\x00"
+                          "\x20\x00\x00\x03", 20) == 0) {
+        edm_request = PROBE_EXECUTE_DIM;
+    } else if (len == 4 && data[1] == 0 && data[2] == 0) {
+        if (data[0] == 0x21 && (data[3] <= EDM_LAST_BPC || data[3] == EDM_CFG || data[3] == EDM_SW ||
+                                 data[3] == EDM_CTL || data[3] == EDM_DIMBR || data[3] == EDM_TECR0))
+            edm_request = PROBE_READ_EDMSR;
+        else if (data[0] == 0x20 && data[3] <= EDM_MISC_ACC_CTL && data[3] != EDM_MISC_CMDR)
+            edm_request = PROBE_READ_MISC;
+        else if (data[0] == 0x22 && data[3] == 0)
+            edm_request = PROBE_READ_DTR;
+    } else if (len == 8 && memcmp(data, "\x21\x00\x00\x30\x22\x00\x00\x00", 8) == 0) {
+        edm_request = PROBE_READ_EDMSW_DTR;
+    } else if (len == 8 && memcmp(data, "\x28\x00\x00\x01", 4) == 0) {
+        edm_request = PROBE_WRITE_MISC;
+    } else if (len == 8 && memcmp(data, "\x28\x00\x00", 3) == 0 &&
+               (data[4] | data[5] | data[6]) == 0) {
+        if ((data[3] == EDM_MISC_CMDR && (data[7] == 0 || data[7] == 4 || data[7] == 5)) ||
+            (data[3] == EDM_MISC_DBGER && data[7] > 0 && data[7] <= 0x1f) ||
+            (data[3] == EDM_MISC_DIMIR && data[7] == 0) ||
+            (data[3] == EDM_MISC_ACC_CTL && data[7] <= 2))
+            edm_request = PROBE_WRITE_MISC;
+    } else if (len == 8 && memcmp(data, "\x29\x00\x00", 3) == 0 &&
+               (data[3] <= EDM_LAST_BPC || data[3] == EDM_CTL || data[3] == EDM_DIMBR)) {
+        edm_request = PROBE_WRITE_EDMSR;
+    } else if (len == 8 && memcmp(data, "\x2a\x00\x00\x00", 4) == 0) {
+        edm_request = PROBE_WRITE_DTR;
+    } else if (len == 12 && memcmp(data, "\x2a\x00\x00\x00", 4) == 0 &&
+               memcmp(data + 8, "\x21\x00\x00\x30", 4) == 0) {
+        edm_request = PROBE_WRITE_DTR_EDMSW;
+    }
+    if (edm_request != PROBE_IDLE) {
+        if (boot_state == BOOT_IDLE && target_probe_pending == PROBE_IDLE && !target_probe_length) {
+            edm_address = data[3];
+            if (len == 8 || edm_request == PROBE_WRITE_DTR_EDMSW)
+                edm_write_value = read_be32(data + 4);
+            else if (edm_request == PROBE_EXECUTE_DIM)
+                for (unsigned i = 0; i < 4; ++i)
+                    edm_dim_words[i] = read_be32(data + 4 + 4 * i);
+            target_probe_pending = edm_request;
+        }
+        return;
+    }
+
     if (AICE_ENABLE_DIAGNOSTICS && len == sizeof(sdp_probe_request) + 1 &&
         memcmp(data, sdp_probe_request, sizeof(sdp_probe_request)) == 0 &&
         data[4] >= 1 && data[4] <= 142) {
@@ -1515,12 +2296,85 @@ void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len)
         }
         return;
     }
-    if (len == 3 && data[0] == 0x50 && data[1] == 0 &&
-        ((data[2] >= 1 && data[2] <= 4) || data[2] == 0x22)) {
-        control_pending = data[2] == 0x22 ? 5 : data[2];
-    } else if (first_unhandled[0] == 0) {
-        memcpy(first_unhandled + 1, data, (unsigned)len);
-        first_unhandled[0] = (uint8_t)len;
+    if (len == 3 && data[0] == 0x50 && data[1] == 0) {
+        uint8_t reply = CTRL_IDLE;
+        if (data[2] == 0)
+            reply = CTRL_ICE_STATE;
+        else if (data[2] >= 1 && data[2] <= 4)
+            reply = data[2];
+        else if (data[2] == 0x22)
+            reply = CTRL_BATCH_INFO;
+        else if (data[2] == 0x3b)
+            reply = CTRL_BATCH_BUF5;
+        if (reply != CTRL_IDLE) {
+            if (control_pending == CTRL_IDLE)
+                control_pending = reply;
+            return;
+        }
+    }
+
+    if (len == 7 && data[0] == 0x51 && data[1] == 0) {
+        const uint32_t value = read_be32(data + 3);
+        uint8_t reply = CTRL_IDLE;
+        if (data[2] == 0x01 && value == 0x02) {
+            // AICE TRST: reinitialize the two-wire debug link before acknowledging.
+            reply = CTRL_RESYNC;
+        } else if (data[2] == 0 && value == AICE_CLOCK_AUTO) {
+            reply = CTRL_CLOCK_SCAN;
+        } else if ((data[2] == 0 && value == AICE_CLOCK_PROFILE) ||
+                   (data[2] == 0x07 && value == AICE_TIMEOUT_MS)) {
+            // The probe has one validated SDP profile. Its transactions complete within 500 ms.
+            reply = CTRL_WRITE_ACK;
+        } else if (data[2] == 0x04 && (value & ~4U) == 0xc0000001U) {
+            reply = CTRL_SET_PIN_STATUS;
+        } else if (data[2] == 0x02 && value == 1) {
+            // There is no latched timeout in the current transport.
+            reply = CTRL_WRITE_ACK;
+        }
+        if (reply != CTRL_IDLE) {
+            if (control_pending == CTRL_IDLE) {
+                if (reply == CTRL_SET_PIN_STATUS)
+                    pending_pin_status = (uint8_t)value;
+                control_pending = reply;
+            }
+            return;
+        }
+    }
+
+    remember_unhandled(data, (unsigned)len);
+}
+
+static uint8_t execute_target_probe(void)
+{
+    switch (target_probe_pending) {
+    case PROBE_ANDES_SDP:
+        if (!AICE_ENABLE_DIAGNOSTICS)
+            return 0;
+        probe_andes_sdp();
+        last_target_poll = SysTick->CNTL;
+        sdp_drive_pins(0);
+        return 10;
+    case PROBE_AICE_SCAN: {
+        const uint32_t id = scan_bp26();
+        // The count is encoded as count minus one, or 0xff for an empty chain.
+        target_probe_reply[0] = 0;
+        target_probe_reply[1] = id ? 0 : 0xff;
+        write_be32(target_probe_reply + 2, id);
+        return 6;
+    }
+    case PROBE_READ_EDMSW_DTR:
+        return probe_edm(PROBE_READ_EDMSR, EDM_SW, 0, target_probe_reply) &&
+               probe_edm(PROBE_READ_DTR, 0, 0, target_probe_reply + 8) ? 16 : 0;
+    case PROBE_EXECUTE_DIM:
+        return probe_execute_dim();
+    case PROBE_MEMORY_WORDS:
+        return probe_memory_words();
+    case PROBE_FAST_READ:
+        return probe_fast_memory_read();
+    case PROBE_FAST_WRITE:
+        return probe_fast_memory_write();
+    default:
+        return probe_edm(target_probe_pending, edm_address, edm_write_value, target_probe_reply);
     }
 }
 
@@ -1533,15 +2387,27 @@ int main(void)
     funPinMode(BOOT_LED_PIN, GPIO_ModeOut_PP_5mA);
     USBFSSetup();
     for (;;) {
+        const uint32_t now = SysTick->CNTL;
+        const unsigned transfer_led_due = transfer_led_state != TRANSFER_LED_IDLE &&
+            (now - transfer_led_tick >= TRANSFER_LED_HALF_PERIOD ||
+             now - last_transfer_tick >= TRANSFER_LED_IDLE_TIMEOUT);
         const unsigned poll_due = USBFSCTX.USBFS_DevConfig &&
-            (uint32_t)(SysTick->CNTL - last_target_poll) >= target_poll_interval;
+            now - last_target_poll >= target_poll_interval;
+        const unsigned memory_pack_due = memory_receive_open &&
+            now - memory_receive_tick >= MEMORY_PACK_IDLE_TICKS;
         if (!control_pending && !target_probe_pending && !target_probe_length &&
-            boot_state == BOOT_IDLE && !poll_due) {
+            boot_state == BOOT_IDLE && !poll_due && !transfer_led_due && !memory_pack_due) {
             if (USBFSCTX.USBFS_DevConfig)
                 sdp_idle_clock_burst();
             continue;
         }
         NVIC_DisableIRQ(USB_IRQn);
+        // Hosts can end a word pack with a full USB packet and no zero-length packet.
+        if (memory_pack_due && memory_receive_open &&
+            SysTick->CNTL - memory_receive_tick >= MEMORY_PACK_IDLE_TICKS)
+            finish_memory_pack();
+        if (transfer_led_due)
+            update_transfer_led(now);
         if (boot_state == BOOT_ACKED) {
             USBFSReset();
             __disable_irq();
@@ -1553,29 +2419,35 @@ int main(void)
             if (boot_state == BOOT_REQUESTED &&
                 USBFS_SendEndpointNEW(3, enter_boot_reply, sizeof(enter_boot_reply), 0) == 0)
                 boot_state = BOOT_REPLY_SENT;
-            else if (boot_state == BOOT_IDLE && control_pending &&
-                     USBFS_SendEndpointNEW(3, control_replies[control_pending - 1], 6, 0) == 0)
-                control_pending = 0;
-            else if (boot_state == BOOT_IDLE && !control_pending && !USBFSCTX.endpoints[3].busy) {
-                if (AICE_ENABLE_DIAGNOSTICS && target_probe_pending == PROBE_ANDES_SDP) {
-                    probe_andes_sdp();
-                    target_probe_length = sizeof(target_probe_reply);
-                    last_target_poll = SysTick->CNTL;
-                    sdp_drive_pins(0);
-                } else if (target_probe_pending == PROBE_AICE_SCAN) {
-                    const uint32_t id = scan_bp26();
-                    // The count is encoded as count minus one, or 0xff for an empty chain.
-                    target_probe_reply[0] = 0;
-                    target_probe_reply[1] = id ? 0 : 0xff;
-                    for (unsigned i = 0; i < 4; ++i)
-                        target_probe_reply[2 + i] = (uint8_t)(id >> (24 - 8 * i));
-                    target_probe_length = 6;
+            else if (boot_state == BOOT_IDLE && control_pending && !target_probe_length &&
+                     target_probe_pending != PROBE_FAST_READ &&
+                     !(target_probe_pending == PROBE_MEMORY_WORDS && memory_reply_offset) &&
+                     !USBFSCTX.endpoints[3].busy) {
+                if (control_pending == CTRL_RESYNC || control_pending == CTRL_CLOCK_SCAN) {
+                    if (control_pending == CTRL_RESYNC)
+                        target_poll_interval = 0;
+                    scan_bp26();
+                    control_pending = CTRL_WRITE_ACK;
+                } else if (control_pending == CTRL_SET_PIN_STATUS) {
+                    // Store the AICE DBGI routing flag. The SDP target has only TCKC and TMSC.
+                    control_replies[CTRL_PIN_STATUS - 1][5] = pending_pin_status;
+                    control_pending = CTRL_WRITE_ACK;
                 }
-                target_probe_pending = PROBE_IDLE;
-                if (target_probe_length &&
-                    USBFS_SendEndpointNEW(3, target_probe_reply, target_probe_length, 0) == 0)
-                    target_probe_length = 0;
-                else if (!target_probe_length && poll_due &&
+                const int length = control_pending == CTRL_WRITE_ACK ? 2 : 6;
+                if (USBFS_SendEndpointNEW(3, control_replies[control_pending - 1], length, 0) == 0)
+                    control_pending = CTRL_IDLE;
+            } else if (boot_state == BOOT_IDLE && !USBFSCTX.endpoints[3].busy) {
+                if (!target_probe_length && target_probe_pending != PROBE_IDLE) {
+                    target_probe_length = execute_target_probe();
+                    const unsigned more = (target_probe_pending == PROBE_FAST_READ && fast_read_words_left) ||
+                        (target_probe_pending == PROBE_MEMORY_WORDS && memory_reply_offset < memory_reply_size);
+                    if (!more)
+                        target_probe_pending = PROBE_IDLE;
+                }
+                if (target_probe_length) {
+                    if (USBFS_SendEndpointNEW(3, target_probe_reply, target_probe_length, 0) == 0)
+                        target_probe_length = 0;
+                } else if (target_probe_pending == PROBE_IDLE && poll_due &&
                          (uint32_t)(SysTick->CNTL - last_target_poll) >= target_poll_interval)
                     scan_bp26();
             }

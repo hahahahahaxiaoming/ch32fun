@@ -11,7 +11,8 @@
 #define FUSB_HID_INTERFACES 0
 #define FUSB_USER_HANDLERS 1
 #define FUSB_VDD_5V FUNCONF_USE_5V_VDD
-#define FUSB_FROM_RAM 1
+/* USB endpoint DMA buffers live in RAM. Run protocol handling from flash. */
+#define FUSB_FROM_RAM 0
 void aice_usb_reset(void);
 #define FUSB_RESET_CALLBACK aice_usb_reset
 
