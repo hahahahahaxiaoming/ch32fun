@@ -23,6 +23,8 @@ unsigned sdp_led_due(uint32_t now);
 void sdp_update_led(uint32_t now);
 
 uint32_t sdp_read_mem_word(uint32_t word_address);
+unsigned sdp_transfer_mem_narrow(uint32_t address, unsigned width, unsigned write,
+                                 uint32_t *value);
 unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count);
 unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count);
 unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count);

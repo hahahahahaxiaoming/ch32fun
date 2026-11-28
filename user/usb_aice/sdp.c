@@ -1598,6 +1598,69 @@ uint32_t sdp_read_mem_word(uint32_t word_address)
     return value;
 }
 
+unsigned sdp_transfer_mem_narrow(uint32_t address, unsigned width, unsigned write,
+                                 uint32_t *value)
+{
+    // Byte and halfword accesses have different TAP setup bits and address widths.
+    static const uint8_t setup[] = {
+        0x09, 0x09, 0x08, 0x4c, 0x04, 0x08, 0x21, 0x09, 0x04, 0x1c, 0x08,
+        0x08, 0x1d, 0x05, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
+    };
+    static const SdpMemoryTiming timing = {0, 1, 0};
+    uint8_t pulses[96];
+    const unsigned byte_access = width == 8;
+    const unsigned address_bits = byte_access ? 32 : 31;
+    const unsigned idle_clocks = write ? 6 : 9;
+
+    note_target_transfer();
+    memcpy(pulses, setup, sizeof(setup));
+    if (byte_access) {
+        pulses[4] |= 1;
+        if (!write) {
+            pulses[6] &= ~1U;
+            pulses[9] |= 1;
+        }
+    }
+    sdp_shift_memory_control(pulses, sizeof(setup));
+
+    sdp_prepare_memory_field(pulses, &timing, write ? *value : 0, width, 26);
+    sdp_shift_memory_bits(pulses, width, 0);
+    sdp_prepare_memory_field(pulses, &timing, address, address_bits, 30);
+    sdp_shift_memory_bits(pulses, address_bits, 0);
+
+    // The narrow write updates the bus before a six-clock idle, and the read
+    // uses a nine-clock idle. Both scans then return data and the address echo.
+    memcpy(pulses, sdp_word_read_wait, 8);
+    pulses[0] |= write;
+    memset(pulses + 8, 0x0c, idle_clocks);
+    memcpy(pulses + 8 + idle_clocks, sdp_word_read_wait + 18, 4);
+    sdp_shift_memory_control(pulses, 12 + idle_clocks);
+
+    sdp_prepare_memory_field(pulses, &timing, 0, width, 26);
+    const uint32_t result = sdp_shift_memory_bits(pulses, width, !write) >> (32 - width);
+    sdp_prepare_memory_field(pulses, &timing, address, address_bits, 30);
+    const uint32_t echo = sdp_shift_memory_bits(pulses, address_bits, 1) >> (32 - address_bits);
+
+    memcpy(pulses, sdp_word_read_exit, 8);
+    pulses[0] |= write;
+    memset(pulses + 8, 0x0c, idle_clocks);
+    pulses[8 + idle_clocks] = write ? 0x80 : 0x98;
+    pulses[9 + idle_clocks] = 0x48;
+    pulses[10 + idle_clocks] = 0x18;
+    sdp_shift_memory_control(pulses, 11 + idle_clocks);
+    sdp_drive_pins(0);
+    last_target_poll = SysTick->CNTL;
+
+    // The returned direction occupies the last clock in the address field.
+    // The other clocks carry the request address shifted right by one bit.
+    const uint32_t expected = (address >> 1) | ((uint32_t)write << (address_bits - 1));
+    if (echo != expected)
+        return 0;
+    if (!write)
+        *value = result;
+    return 1;
+}
+
 static uint32_t sdp_shift_short_word_write(const uint8_t *pulses)
 {
     enum {

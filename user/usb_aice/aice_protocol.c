@@ -95,23 +95,45 @@ static uint8_t probe_read_mem_word(uint32_t word_address, uint8_t *reply)
     return 8;
 }
 
-static unsigned memory_word_request_size(const uint8_t *data, unsigned remaining)
+static unsigned is_memory_access(uint8_t command)
+{
+    const unsigned read_command = command & ~0x08U;
+    return read_command >= 0x24 && read_command <= 0x26;
+}
+
+static uint8_t probe_mem_narrow(const uint8_t *request, uint32_t address, uint8_t *reply)
+{
+    const unsigned write = (request[0] & 0x08U) != 0;
+    const unsigned width = (request[0] & 1U) ? 16 : 8;
+    uint32_t value = write ? read_be32(request + 8) : 0;
+    const unsigned ok = ensure_target() && sdp_transfer_mem_narrow(address, width, write, &value);
+    write_be32(reply, (uint32_t)(ok ? request[0] : 0xff) << 24);
+    if (!write)
+        write_be32(reply + 4, ok ? value : 0);
+    return write ? 4 : 8;
+}
+
+static unsigned memory_request_size(const uint8_t *data, unsigned remaining)
 {
     if (remaining < 8 || (data[1] | data[2]) != 0)
         return 0;
     if (data[0] == 0x28 && data[3] == EDM_MISC_SBAR)
         return 8;
-    if (data[3] != 0 || data[4] >= 0x40)
+    if (data[3] != 0 || !is_memory_access(data[0]))
         return 0;
-    if (data[0] == 0x26)
+    const unsigned read_command = data[0] & ~0x08U;
+    const unsigned max_address_byte = 0x100U >> (read_command - 0x24);
+    if (data[4] >= max_address_byte)
+        return 0;
+    if ((data[0] & 0x08U) == 0)
         return 8;
-    return data[0] == 0x2e && remaining >= 12 ? 12 : 0;
+    return remaining >= 12 ? 12 : 0;
 }
 
 static unsigned valid_memory_requests(const uint8_t *data, unsigned length)
 {
     for (unsigned offset = 0; offset < length;) {
-        const unsigned size = memory_word_request_size(data + offset, length - offset);
+        const unsigned size = memory_request_size(data + offset, length - offset);
         if (!size)
             return 0;
         offset += size;
@@ -152,6 +174,9 @@ static unsigned execute_memory_words(void)
         if (request[0] == 0x26) {
             count = probe_read_mem_word(address, reply);
             offset += 8;
+        } else if (is_memory_access(request[0])) {
+            count = probe_mem_narrow(request, address, reply);
+            offset += (request[0] & 0x08U) ? 12 : 8;
         } else {
             count = probe_edm(PROBE_WRITE_MISC, EDM_MISC_SBAR, address, reply);
             offset += 8;
@@ -421,7 +446,7 @@ void aice_receive(const uint8_t *data, unsigned len)
         return;
     }
 
-    if (data[0] == 0x26 || data[0] == 0x2e ||
+    if (is_memory_access(data[0]) ||
         (len > 8 && memcmp(data, "\x28\x00\x00\x01", 4) == 0)) {
         if (target_probe_pending == PROBE_IDLE && !target_probe_length) {
             memory_request_length = 0;
