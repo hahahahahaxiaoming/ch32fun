@@ -23,11 +23,12 @@ unsigned sdp_led_due(uint32_t now);
 void sdp_update_led(uint32_t now);
 
 uint32_t sdp_read_mem_word(uint32_t word_address);
-unsigned sdp_write_mem_word(uint32_t word_address, uint32_t value);
+unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count);
+unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count);
 unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count);
 unsigned sdp_edm_transfer(enum SdpEdmOperation operation, unsigned address,
                           uint32_t value, uint32_t *result);
-unsigned sdp_program_dim(const volatile uint32_t instructions[4]);
+unsigned sdp_program_dim(const volatile uint32_t instructions[4], uint8_t *pulses, unsigned capacity);
 void sdp_execute_dim(void);
 uint8_t sdp_run_diagnostic(unsigned mode, uint32_t ids[2]);
 

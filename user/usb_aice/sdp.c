@@ -769,8 +769,8 @@ static inline __attribute__((always_inline)) void sdp_shift_prepared(
     }
 }
 
-static inline __attribute__((always_inline)) unsigned sdp_rotated_pulse(
-    uint32_t port, uint32_t driven, unsigned value, unsigned high, unsigned sample)
+static inline __attribute__((always_inline)) unsigned sdp_pulse_with_setup(
+    uint32_t port, uint32_t driven, unsigned value, unsigned high, unsigned sample, unsigned setup)
 {
     const uint32_t clock = 1U << 2;
     const uint32_t data = 1U << 3;
@@ -778,12 +778,18 @@ static inline __attribute__((always_inline)) unsigned sdp_rotated_pulse(
     if (value < 2)
         R32_PA_OUT = level;
     R32_PA_DIR = value < 2 ? driven : (driven & ~data);
-    __asm__ volatile(".rept 4\n\tnop\n\t.endr" ::: "memory");
+    __asm__ volatile(".rept %c0\n\tnop\n\t.endr" :: "i"(setup) : "memory");
     R32_PA_SET = clock;
     sdp_hold_clock_high(high);
     const uint32_t observed = sample ? R32_PA_PIN : 0;
     R32_PA_CLR = clock;
     return (observed & data) != 0;
+}
+
+static inline __attribute__((always_inline)) unsigned sdp_rotated_pulse(
+    uint32_t port, uint32_t driven, unsigned value, unsigned high, unsigned sample)
+{
+    return sdp_pulse_with_setup(port, driven, value, high, sample, 4);
 }
 
 static void __attribute__((noinline, section(".highcode"))) sdp_shift_rotated(
@@ -928,79 +934,62 @@ static const uint8_t edm_dtr_profile[] __attribute__((section(".rodata.aice_edm"
 
 // Stock SDP word read. It returns the previous bus data, issues the address,
 // then shifts out the requested data before repeating the same address.
-static const uint8_t sdp_read_mem_word_profile[] __attribute__((section(".rodata.aice_edm"))) = {
-    0x09, 0x09, 0x08, 0x4c, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09, 0x08, 0x1d, 0x04, 0x09, 0x54,
-    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08,
-    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
-    0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
-    0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04,
-    0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
-    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04,
-    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08,
-    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22,
-    0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
-    0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08,
-    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22,
-    0x08, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
-    0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0x28, 0x0c, 0x0c, 0x08, 0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x0c,
-    0x0c, 0xc4, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
-    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
-    0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08,
-    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
-    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
-    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
-    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x08, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
-    0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
-    0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08,
-    0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04,
-    0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x22,
-    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08,
-    0x08, 0x1e, 0x04, 0x09, 0x4d, 0x0d, 0x2c, 0x0c, 0x0c, 0x08, 0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x08,
-    0x0c, 0x90,
+// The read scan holds its control clocks and bit timing masks in SRAM.
+static const uint8_t sdp_word_read_setup[] __attribute__((section(".srodata.aice_word_read"))) = {
+    0x09, 0x09, 0x08, 0x4c, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09,
+    0x08, 0x1d, 0x04, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
+};
+static const uint8_t sdp_word_read_wait[] __attribute__((section(".srodata.aice_word_read"))) = {
+    0x08, 0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0x28, 0x0c, 0x0c, 0x08,
+    0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x0c, 0x0c, 0xc4, 0x0d, 0x0c, 0x50,
+};
+static const uint8_t sdp_word_read_exit[] __attribute__((section(".srodata.aice_word_read"))) = {
+    0x08, 0x08, 0x1e, 0x04, 0x09, 0x4d, 0x0d, 0x2c, 0x0c, 0x0c, 0x08,
+    0x0c, 0x0c, 0x0c, 0x0c, 0x08, 0x08, 0x0c, 0x90,
 };
 
-// Stock SDP word write. The three address fields use the same word address.
-// Only the first field has the write bit set.
-static const uint8_t sdp_write_mem_word_profile[] __attribute__((section(".rodata.aice_edm"))) = {
-    0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09, 0x08, 0x1d, 0x04, 0x09, 0x54,
-    0x09, 0x44, 0x0d, 0x0c, 0x50, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
-    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
-    0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x08,
-    0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04,
-    0x1a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a,
-    0x08, 0x08, 0x1a, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04,
-    0x08, 0x1e, 0x08, 0x08, 0x4a, 0x08, 0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
-    0x22, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22,
-    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
-    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
-    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e,
-    0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x09,
-    0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0xe0, 0x09, 0x08, 0x4c, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a,
-    0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04,
-    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04,
-    0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e,
-    0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04,
-    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
-    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x4a, 0x08, 0x08, 0x1e, 0x08, 0x08, 0x22,
-    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08,
-    0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
-    0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22,
-    0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08,
-    0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04,
-    0x1e, 0x04, 0x08, 0x1e, 0x05, 0x08, 0x22, 0x08, 0x05, 0x52, 0x09, 0x94, 0x0d, 0x0c, 0x50, 0x04,
-    0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08,
-    0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e,
-    0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1e, 0x08,
-    0x08, 0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08,
-    0x1a, 0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x1a,
-    0x08, 0x04, 0x1a, 0x04, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x08, 0x1a, 0x08, 0x08, 0x4a, 0x04,
-    0x08, 0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
-    0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
-    0x08, 0x04, 0x1e, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x08,
-    0x08, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08,
-    0x22, 0x08, 0x04, 0x1e, 0x04, 0x08, 0x1e, 0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22,
-    0x08, 0x04, 0x22, 0x08, 0x08, 0x1e, 0x04, 0x08, 0x22, 0x09, 0x04, 0x22, 0x08, 0x05, 0x4e, 0x09,
-    0x78, 0x48, 0x18,
+
+// Short non-data sections of the memory-write scan, loaded to SRAM at startup.
+static const uint8_t sdp_word_write_setup[] __attribute__((section(".srodata.aice_word_write"))) = {
+    0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x20, 0x08, 0x04, 0x1c, 0x09,
+    0x08, 0x1d, 0x04, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
+};
+// After the address update, leave the bus in Idle before reading its echo.
+static const uint8_t sdp_word_write_wait[] __attribute__((section(".srodata.aice_word_write"))) = {
+    0x09, 0x04, 0x1e, 0x09, 0x05, 0x4e, 0x09, 0x28,
+    0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c,
+    0xc4, 0x0d, 0x0c, 0x50,
+};
+static const uint8_t sdp_word_write_exit[] __attribute__((section(".srodata.aice_word_write"))) = {
+    0x09, 0x04, 0x22, 0x08, 0x05, 0x4e, 0x09, 0x78, 0x48, 0x18,
+};
+
+typedef struct {
+    uint32_t tdi_high;
+    uint32_t tms_high;
+    uint32_t tdo_high;
+} SdpMemoryTiming;
+
+static const SdpMemoryTiming sdp_word_read_timing[] __attribute__((section(".srodata.aice_word_read"))) = {
+    {0x3def7bdeU, 0x5ef7bdefU, 0x62108421U}, // previous data
+    {0x1fdedb5eU, 0x37bdafbdU, 0x2929490bU}, // request address
+    {0x1ce77bdeU, 0x4e73bdefU, 0x6318c423U}, // read data
+    {0x3b7bdaf7U, 0x37f7a5edU, 0x2d29495bU}, // readback address
+};
+
+enum {
+    SDP_WORD_WRITE_DATA,
+    SDP_WORD_WRITE_ADDRESS,
+    SDP_WORD_WRITE_ECHO_DATA,
+    SDP_WORD_WRITE_ECHO_ADDRESS,
+};
+
+// Each set bit adds four ticks to the high phase at the corresponding data bit.
+static const SdpMemoryTiming sdp_word_write_timing[] __attribute__((section(".srodata.aice_word_write"))) = {
+    [SDP_WORD_WRITE_DATA] = {0x3b7ddb66U, 0x5fb6c9b3U, 0x6cd22499U},
+    [SDP_WORD_WRITE_ADDRESS] = {0x2d6b5b7bU, 0x12d6b6b7U, 0x24a5252dU},
+    [SDP_WORD_WRITE_ECHO_DATA] = {0x139cef73U, 0x19ce77b9U, 0x0c6339ccU},
+    [SDP_WORD_WRITE_ECHO_ADDRESS] = {0x1b5bdb5aU, 0x36b7b6b5U, 0x2d2d6529U},
 };
 
 static void __attribute__((noinline, section(".highcode"))) sdp_shift_edm(
@@ -1024,28 +1013,16 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_edm(
     results[1] = second;
 }
 
-static uint32_t __attribute__((noinline, section(".highcode"))) sdp_shift_memory(
-    const uint8_t *pulses, unsigned count, unsigned sample_bit)
+static void __attribute__((noinline, section(".highcode"))) sdp_shift_memory_control(
+    const uint8_t *pulses, unsigned count)
 {
     const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
     const uint32_t driven = R32_PA_DIR | (1U << 3);
-    const uint8_t *end = pulses + count;
-    const uint8_t *next_sample = pulses + sample_bit;
-    const uint8_t *last_sample = next_sample + 3 * 31;
-    uint32_t value = 0;
-
     R32_PA_OUT = port;
-    // The memory profiles return one data bit per three clocks. Sample only that phase.
-    for (; pulses != end; ++pulses) {
-        const uint8_t pulse = *pulses;
-        const unsigned sample = pulses == next_sample;
-        const uint32_t bit = sdp_rotated_pulse(port, driven, pulse & 3U, pulse & ~3U, sample);
-        if (sample) {
-            value = (value >> 1) | (bit << 31);
-            next_sample = pulses == last_sample ? end : pulses + 3;
-        }
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t pulse = pulses[i];
+        sdp_pulse_with_setup(port, driven, pulse & 3U, pulse & ~3U, 0, 1);
     }
-    return value;
 }
 
 static uint8_t __attribute__((noinline, section(".highcode"))) sdp_send_stock_preamble(
@@ -1474,58 +1451,232 @@ void sdp_update_led(uint32_t now)
     }
 }
 
+static void __attribute__((noinline, section(".highcode"))) sdp_prepare_memory_field(
+    uint8_t *pulses, const SdpMemoryTiming *timing, uint32_t word,
+    unsigned count, unsigned tdo_base)
+{
+    uint32_t tdi_high = timing->tdi_high;
+    uint32_t tms_high = timing->tms_high;
+    uint32_t tdo_high = timing->tdo_high;
+    for (unsigned i = 0; i < count; ++i, pulses += 3) {
+        pulses[0] = (uint8_t)(4U + ((tdi_high & 1U) << 2) + (word & 1U));
+        pulses[1] = (uint8_t)(4U + ((tms_high & 1U) << 2));
+        pulses[2] = (uint8_t)(tdo_base + ((tdo_high & 1U) << 2));
+        word >>= 1;
+        tdi_high >>= 1;
+        tms_high >>= 1;
+        tdo_high >>= 1;
+    }
+}
+
+enum {
+    SDP_WRITE_DATA_BIT = 21,
+    SDP_WRITE_ADDRESS_BIT = 117,
+    SDP_WRITE_ECHO_BIT = 324,
+    SDP_WRITE_ECHO_SAMPLE = 323,
+    SDP_WRITE_SCAN_LENGTH = 424,
+};
+
+static void sdp_prepare_word_write(uint8_t *pulses)
+{
+    memcpy(pulses, sdp_word_write_setup, sizeof(sdp_word_write_setup));
+    sdp_prepare_memory_field(pulses + SDP_WRITE_DATA_BIT, &sdp_word_write_timing[SDP_WORD_WRITE_DATA], 0, 31, 26);
+    pulses[114] = 8;
+    pulses[115] = 8;
+    pulses[116] = 74;
+
+    sdp_prepare_memory_field(pulses + SDP_WRITE_ADDRESS_BIT,
+        &sdp_word_write_timing[SDP_WORD_WRITE_ADDRESS], 0, 30, 30);
+    memcpy(pulses + 207, sdp_word_write_wait, sizeof(sdp_word_write_wait));
+
+    // Shift out the pending bus data, then scan the address once to check the echo.
+    sdp_prepare_memory_field(pulses + 228, &sdp_word_write_timing[SDP_WORD_WRITE_ECHO_DATA], 0, 29, 26);
+    pulses[315] = 8;
+    pulses[316] = 8;
+    pulses[317] = 26;
+    pulses[318] = 8;
+    pulses[319] = 8;
+    pulses[320] = 26;
+    pulses[321] = 8;
+    pulses[322] = 8;
+    pulses[SDP_WRITE_ECHO_SAMPLE] = 74;
+    sdp_prepare_memory_field(pulses + SDP_WRITE_ECHO_BIT,
+        &sdp_word_write_timing[SDP_WORD_WRITE_ECHO_ADDRESS], 0, 30, 30);
+    memcpy(pulses + 414, sdp_word_write_exit, sizeof(sdp_word_write_exit));
+}
+
+static void __attribute__((noinline, section(".highcode"))) sdp_set_word_write_payload(
+    uint8_t *pulses, uint32_t address, uint32_t value)
+{
+    for (unsigned bit = 0; bit < 30; ++bit, pulses += 3) {
+        const unsigned a = address & 1U;
+        pulses[SDP_WRITE_DATA_BIT] = (pulses[SDP_WRITE_DATA_BIT] & ~1U) | (value & 1U);
+        pulses[SDP_WRITE_ADDRESS_BIT] = (pulses[SDP_WRITE_ADDRESS_BIT] & ~1U) | a;
+        pulses[SDP_WRITE_ECHO_BIT] = (pulses[SDP_WRITE_ECHO_BIT] & ~1U) | a;
+        address >>= 1;
+        value >>= 1;
+    }
+    pulses[SDP_WRITE_DATA_BIT] = (pulses[SDP_WRITE_DATA_BIT] & ~1U) | (value & 1U);
+    pulses[SDP_WRITE_DATA_BIT + 3] = (pulses[SDP_WRITE_DATA_BIT + 3] & ~1U) | (value >> 1);
+}
+
+static uint32_t sdp_load_be32(const uint8_t *data)
+{
+    return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+           ((uint32_t)data[2] << 8) | data[3];
+}
+
+static uint32_t __attribute__((noinline, section(".highcode"))) sdp_shift_memory_bits(
+    const uint8_t *pulses, unsigned count, unsigned sample)
+{
+    const uint32_t clock = 1U << 2;
+    const uint32_t data = 1U << 3;
+    const uint32_t port = R32_PA_OUT & ~(clock | data);
+    const uint32_t driven = R32_PA_DIR | data;
+    const uint32_t released = driven & ~data;
+    uint32_t echo = 0;
+
+    for (unsigned i = 0; i < count; ++i, pulses += 3) {
+        const uint32_t tdi = port | ((pulses[0] & 1U) << 3);
+        const uint32_t tms = port | ((pulses[1] & 1U) << 3);
+        R32_PA_OUT = tdi;
+        R32_PA_DIR = driven;
+        R32_PA_OUT = tdi | clock;
+        __asm__ volatile("nop" ::: "memory");
+        R32_PA_OUT = tms;
+        __asm__ volatile("nop" ::: "memory");
+        R32_PA_OUT = tms | clock;
+        __asm__ volatile("nop" ::: "memory");
+
+        // Release D4 after the two host phases. Keep the profiled target hold.
+        R32_PA_OUT = tms;
+        R32_PA_DIR = released;
+        R32_PA_OUT = tms | clock;
+        sdp_hold_clock_high(pulses[2] & ~3U);
+        const uint32_t bit = sample ? (R32_PA_PIN & data) != 0 : 0;
+        R32_PA_OUT = tms;
+        echo = (echo >> 1) | (bit << 31);
+    }
+    return echo;
+}
+
 uint32_t sdp_read_mem_word(uint32_t word_address)
 {
+    enum {
+        previous_data = 21,
+        request_address = 117,
+        wait = 207,
+        read_data = 229,
+        readback_address = 325,
+        exit = 415,
+        scan_length = 434,
+    };
+    uint8_t pulses[scan_length];
     note_target_transfer();
+    memcpy(pulses, sdp_word_read_setup, sizeof(sdp_word_read_setup));
+    sdp_prepare_memory_field(pulses + previous_data, &sdp_word_read_timing[0], 0, 31, 26);
+    pulses[114] = 8;
+    pulses[115] = 8;
+    pulses[116] = 74;
+    sdp_prepare_memory_field(pulses + request_address, &sdp_word_read_timing[1], word_address, 30, 30);
+    memcpy(pulses + wait, sdp_word_read_wait, sizeof(sdp_word_read_wait));
+    sdp_prepare_memory_field(pulses + read_data, &sdp_word_read_timing[2], 0, 31, 26);
+    pulses[322] = 8;
+    pulses[323] = 8;
+    pulses[324] = 74;
+    sdp_prepare_memory_field(pulses + readback_address, &sdp_word_read_timing[3], word_address, 30, 30);
+    memcpy(pulses + exit, sdp_word_read_exit, sizeof(sdp_word_read_exit));
 
-    enum { first_address_bit = 117, second_address_bit = 325, read_data_bit = 231 };
-    uint8_t pulses[sizeof(sdp_read_mem_word_profile)];
-    memcpy(pulses, sdp_read_mem_word_profile, sizeof(pulses));
-    for (unsigned i = 0; i < 30; ++i) {
-        const unsigned bit = (word_address >> i) & 1U;
-        pulses[first_address_bit + 3 * i] |= bit;
-        pulses[second_address_bit + 3 * i] |= bit;
-    }
-    const uint32_t value = sdp_shift_memory(pulses, sizeof(pulses), read_data_bit);
+    sdp_shift_memory_control(pulses, previous_data);
+    sdp_shift_memory_bits(pulses + previous_data, (wait - previous_data) / 3, 0);
+    sdp_shift_memory_control(pulses + wait, read_data - wait);
+    const uint32_t value = sdp_shift_memory_bits(pulses + read_data, (readback_address - read_data) / 3, 1);
+    sdp_shift_memory_bits(pulses + readback_address, (exit - readback_address) / 3, 0);
+    sdp_shift_memory_control(pulses + exit, scan_length - exit);
     sdp_drive_pins(0);
     last_target_poll = SysTick->CNTL;
     return value;
 }
 
-unsigned sdp_write_mem_word(uint32_t word_address, uint32_t value)
+static uint32_t sdp_shift_short_word_write(const uint8_t *pulses)
 {
-    note_target_transfer();
+    enum {
+        update = 213,
+        pending_data = 228,
+        exit = 417,
+    };
+    sdp_shift_memory_control(pulses, SDP_WRITE_DATA_BIT);
+    sdp_shift_memory_bits(pulses + SDP_WRITE_DATA_BIT, (update - SDP_WRITE_DATA_BIT) / 3, 0);
+    sdp_shift_memory_control(pulses + update, pending_data - update);
+    sdp_shift_memory_bits(pulses + pending_data, (SDP_WRITE_ECHO_BIT - pending_data) / 3, 0);
+    // The first, unused echo bit precedes the 31 bits sampled here.
+    const uint32_t echo = sdp_shift_memory_bits(pulses + SDP_WRITE_ECHO_BIT,
+        (exit - SDP_WRITE_ECHO_BIT) / 3, 1);
+    sdp_shift_memory_control(pulses + exit, SDP_WRITE_SCAN_LENGTH - exit);
+    return echo;
+}
 
-    enum { data_bit = 21, first_address_bit = 117, second_address_bit = 314,
-           third_address_bit = 511, address_echo_bit = 510 };
-    uint8_t pulses[sizeof(sdp_write_mem_word_profile)];
-    memcpy(pulses, sdp_write_mem_word_profile, sizeof(pulses));
-    for (unsigned i = 0; i < 32; ++i)
-        pulses[data_bit + 3 * i] |= (value >> i) & 1U;
-    for (unsigned i = 0; i < 30; ++i) {
-        const unsigned bit = (word_address >> i) & 1U;
-        pulses[first_address_bit + 3 * i] |= bit;
-        pulses[second_address_bit + 3 * i] |= bit;
-        pulses[third_address_bit + 3 * i] |= bit;
+unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count)
+{
+    uint8_t pulses[SDP_WRITE_SCAN_LENGTH];
+    sdp_prepare_word_write(pulses);
+
+    unsigned completed = 0;
+    for (; completed < count; ++completed, requests += 12) {
+        note_target_transfer();
+        const uint32_t address = sdp_load_be32(requests + 4);
+        sdp_set_word_write_payload(pulses, address, sdp_load_be32(requests + 8));
+        const uint32_t echo = sdp_shift_short_word_write(pulses);
+        sdp_drive_pins(0);
+        last_target_poll = SysTick->CNTL;
+        // The first echo bit can still carry the previous TDO phase.
+        if ((echo ^ (0x40000000U | address)) & ~1U)
+            break;
     }
-    const uint32_t echo = sdp_shift_memory(pulses, sizeof(pulses), address_echo_bit);
-    sdp_drive_pins(0);
-    last_target_poll = SysTick->CNTL;
-    // The first echo bit can still carry the previous TDO phase.
-    const uint32_t expected = 0x40000000U | word_address;
-    return ((echo ^ expected) & ~1U) == 0;
+    return completed;
 }
 
 static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
     uint32_t port, uint32_t driven, uint32_t value, unsigned start_write, unsigned wait_clocks)
 {
-    // Drive the data and control phases, then release D4 for the target phase.
-    for (unsigned bit = 0; bit < 32; ++bit) {
-        sdp_rotated_pulse(port, driven, value & 1U, 4, 0);
-        sdp_rotated_pulse(port, driven, 0, 8, 0);
-        sdp_rotated_pulse(port, driven, 2, bit == 31 ? 72 : 28, 0);
-        value >>= 1;
-    }
+    const uint32_t clock = 1U << 2;
+    const uint32_t data = 1U << 3;
+    const uint32_t released = driven & ~data;
+    const uint32_t control_high = port | clock;
+
+    uint32_t level = port | ((value & 1U) << 3);
+    uint32_t level_high = level | clock;
+    unsigned bits = 31;
+
+    // Schedule the next TDI level during the target phase.
+    __asm__ volatile(
+        "1: sw %[level], 0(%[out])\n"
+        "sw %[driven], 0(%[dir])\n"
+        "sw %[level_high], 0(%[out])\n"
+        "sw %[port], 0(%[out])\n"
+        "sw %[high], 0(%[out])\n"
+        "sw %[port], 0(%[out])\n"
+        "sw %[released], 0(%[dir])\n"
+        "sw %[high], 0(%[out])\n"
+        "srli %[value], %[value], 1\n"
+        "andi %[level], %[value], 1\n"
+        "slli %[level], %[level], 3\n"
+        "or %[level], %[level], %[port]\n"
+        "or %[level_high], %[level], %[clock]\n"
+        "addi %[bits], %[bits], -1\n"
+        "bnez %[bits], 1b\n"
+        "sw %[port], 0(%[out])\n"
+        : [level] "+&r"(level), [level_high] "+&r"(level_high),
+          [value] "+&r"(value), [bits] "+&r"(bits)
+        : [port] "r"(port), [clock] "r"(clock), [high] "r"(control_high),
+          [out] "r"(&R32_PA_OUT), [dir] "r"(&R32_PA_DIR),
+          [driven] "r"(driven), [released] "r"(released)
+        : "memory");
+
+    // Keep the longer boundary clock at the end of the 32-bit field.
+    sdp_rotated_pulse(port, driven, value & 1U, 4, 0);
+    sdp_rotated_pulse(port, driven, 0, 8, 0);
+    sdp_rotated_pulse(port, driven, 2, 72, 0);
     sdp_rotated_pulse(port, driven, start_write, 8, 0);
     sdp_rotated_pulse(port, driven, 1, 8, 0);
     sdp_rotated_pulse(port, driven, 2, 76, 0);
@@ -1544,12 +1695,46 @@ static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
     }
 }
 
-unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
+static void sdp_enter_bus_data_scan(uint32_t port, uint32_t driven)
 {
     static const uint8_t setup[] = {
         0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x21, 0x09, 0x04, 0x1c, 0x09,
         0x08, 0x1d, 0x04, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
     };
+    R32_PA_OUT = port;
+    for (unsigned i = 0; i < sizeof(setup); ++i)
+        sdp_rotated_pulse(port, driven, setup[i] & 3U, setup[i] & ~3U, 0);
+}
+
+static uint32_t __attribute__((noinline, section(".highcode"))) sdp_fastin_shift(
+    uint32_t port, uint32_t driven, unsigned more)
+{
+    uint32_t value = 0;
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        sdp_rotated_pulse(port, driven, 0, 4, 0);
+        sdp_rotated_pulse(port, driven, 0, 8, 0);
+        const uint32_t tdo = sdp_rotated_pulse(port, driven, 2, bit == 31 ? 72 : 28, 1);
+        value = (value >> 1) | (tdo << 31);
+    }
+    sdp_rotated_pulse(port, driven, more, 8, 0);
+    sdp_rotated_pulse(port, driven, 1, 8, 0);
+    sdp_rotated_pulse(port, driven, 2, 76, 0);
+    sdp_rotated_pulse(port, driven, 1, 8, 0);
+    if (more) {
+        for (unsigned i = 0; i < 10; ++i)
+            sdp_rotated_pulse(port, driven, 0, 12, 0);
+        sdp_rotated_pulse(port, driven, 0, 100, 0);
+        sdp_rotated_pulse(port, driven, 1, 12, 0);
+        sdp_rotated_pulse(port, driven, 0, 12, 0);
+        sdp_rotated_pulse(port, driven, 2, 80, 0);
+    } else {
+        sdp_rotated_pulse(port, driven, 0, 40, 0);
+    }
+    return value;
+}
+
+unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count)
+{
     uint32_t result;
     if (!sdp_edm_transfer(SDP_WRITE_MISC, EDM_MISC_SBAR, sbar, &result))
         return 0;
@@ -1557,9 +1742,29 @@ unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
     note_target_transfer();
     const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
     const uint32_t driven = R32_PA_DIR | (1U << 3);
-    R32_PA_OUT = port;
-    for (unsigned i = 0; i < sizeof(setup); ++i)
-        sdp_rotated_pulse(port, driven, setup[i] & 3U, setup[i] & ~3U, 0);
+    sdp_enter_bus_data_scan(port, driven);
+    // The initial scan returns stale data while the first read is issued.
+    sdp_fastin_shift(port, driven, 1);
+    for (unsigned i = 0; i < count; ++i, data += 4) {
+        const uint32_t value = sdp_fastin_shift(port, driven, i + 1 < count);
+        for (unsigned byte = 0; byte < 4; ++byte)
+            data[byte] = (uint8_t)(value >> (24 - 8 * byte));
+    }
+    sdp_drive_pins(0);
+    last_target_poll = SysTick->CNTL;
+    return 1;
+}
+
+unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
+{
+    uint32_t result;
+    if (!sdp_edm_transfer(SDP_WRITE_MISC, EDM_MISC_SBAR, sbar, &result))
+        return 0;
+
+    note_target_transfer();
+    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
+    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    sdp_enter_bus_data_scan(port, driven);
 
     // Leave idle clocks for the bus cycle to settle between data scans.
     const unsigned write_wait = (sbar & 2U) ? 1 : 8;
@@ -1656,15 +1861,17 @@ unsigned sdp_edm_transfer(enum SdpEdmOperation operation, unsigned address,
     return valid;
 }
 
-unsigned __attribute__((noinline)) sdp_program_dim(const volatile uint32_t instructions[4])
+unsigned __attribute__((noinline)) sdp_program_dim(const volatile uint32_t instructions[4],
+                                                        uint8_t *pulses, unsigned capacity)
 {
     enum { first_data = 21, data_period = 107, last_data = first_data + 6 * data_period };
-    uint8_t pulses[sizeof(edm_dim_profile)];
+    if (capacity < sizeof(edm_dim_profile))
+        return 0;
     uint32_t results[2];
     uint32_t words[4];
     for (unsigned i = 0; i < 4; ++i)
         words[i] = instructions[i];
-    memcpy(pulses, edm_dim_profile, sizeof(pulses));
+    memcpy(pulses, edm_dim_profile, sizeof(edm_dim_profile));
     // The first instruction is sent once and the next three are sent in pairs.
     for (unsigned group = 0; group < 7; ++group) {
         const uint32_t word = words[(group + 1) / 2];
@@ -1672,7 +1879,7 @@ unsigned __attribute__((noinline)) sdp_program_dim(const volatile uint32_t instr
         for (unsigned i = 0; i < 32; ++i)
             data[3 * i] = (data[3 * i] & ~1U) | ((word >> i) & 1U);
     }
-    sdp_shift_edm(pulses, sizeof(pulses), first_data, last_data, results);
+    sdp_shift_edm(pulses, sizeof(edm_dim_profile), first_data, last_data, results);
     sdp_drive_pins(0);
     return results[0] == words[0] && results[1] == words[3];
 }

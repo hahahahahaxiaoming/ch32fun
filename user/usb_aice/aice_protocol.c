@@ -91,14 +91,6 @@ static uint8_t probe_read_mem_word(uint32_t word_address, uint8_t *reply)
     return 8;
 }
 
-static uint8_t probe_write_mem_word(uint32_t word_address, uint32_t value, uint8_t *reply)
-{
-    if (!ensure_target())
-        return 0;
-    write_be32(reply, sdp_write_mem_word(word_address, value) ? 0x2e000000U : 0xff000000U);
-    return 4;
-}
-
 static unsigned memory_word_request_size(const uint8_t *data, unsigned remaining)
 {
     if (remaining < 8 || (data[1] | data[2]) != 0)
@@ -133,15 +125,32 @@ static unsigned execute_memory_words(void)
         uint8_t reply[8];
         const uint32_t address = read_be32(request + 4);
         uint8_t count;
+        if (request[0] == 0x2e) {
+            unsigned words = 1;
+            while (offset + (words + 1) * 12 <= memory_request_length &&
+                   request[words * 12] == 0x2e)
+                ++words;
+            if (!ensure_target())
+                break;
+            const unsigned completed = sdp_write_mem_words(request, words);
+            for (unsigned i = 0; i < completed; ++i) {
+                write_be32(memory_requests + reply_length, 0x2e000000U);
+                reply_length += 4;
+            }
+            if (completed != words) {
+                write_be32(memory_requests + reply_length, 0xff000000U);
+                reply_length += 4;
+                break;
+            }
+            offset += words * 12;
+            continue;
+        }
         if (request[0] == 0x26) {
             count = probe_read_mem_word(address, reply);
             offset += 8;
-        } else if (request[0] == 0x28) {
+        } else {
             count = probe_edm(PROBE_WRITE_MISC, EDM_MISC_SBAR, address, reply);
             offset += 8;
-        } else {
-            count = probe_write_mem_word(address, read_be32(request + 8), reply);
-            offset += 12;
         }
         if (!count)
             break;
@@ -174,38 +183,29 @@ static unsigned fast_memory_address_valid(unsigned count, unsigned write)
            ((bus_address & 2U) || (bus_address & ~3U) <= UINT32_MAX - (count - 1U) * 4U);
 }
 
-static void advance_bus_address(void)
-{
-    if (!(bus_address & 2U))
-        bus_address += 4;
-}
-
 static uint8_t probe_fast_memory_read(void)
 {
     unsigned length = 0;
     if (fast_read_words_left == fast_read_word_count) {
-        if (!fast_memory_address_valid(fast_read_word_count, 0)) {
+        if (!fast_memory_address_valid(fast_read_word_count, 0) || !ensure_target() ||
+            !sdp_read_mem_batch(bus_address, memory_requests, fast_read_word_count)) {
             fast_read_words_left = 0;
             write_be32(target_probe_reply, 0xff000000U);
             return 4;
         }
+        if (!(bus_address & 2U))
+            bus_address += fast_read_word_count * 4U;
         write_be32(target_probe_reply, 0x27000000U | ((fast_read_word_count - 1U) << 8));
         length = 4;
     }
 
-    uint8_t word_reply[8];
-    while (fast_read_words_left && length < sizeof(target_probe_reply)) {
-        if (!probe_read_mem_word(bus_address >> 2, word_reply)) {
-            fast_read_words_left = 0;
-            write_be32(target_probe_reply, 0xff000000U);
-            return 4;
-        }
-        memcpy(target_probe_reply + length, word_reply + 4, 4);
-        length += 4;
-        --fast_read_words_left;
-        advance_bus_address();
-    }
-    return (uint8_t)length;
+    unsigned words = (sizeof(target_probe_reply) - length) / 4;
+    if (words > fast_read_words_left)
+        words = fast_read_words_left;
+    const unsigned offset = (fast_read_word_count - fast_read_words_left) * 4;
+    memcpy(target_probe_reply + length, memory_requests + offset, 4 * words);
+    fast_read_words_left -= words;
+    return (uint8_t)(length + 4 * words);
 }
 
 static uint8_t probe_fast_memory_write(void)
@@ -278,7 +278,8 @@ static uint8_t probe_execute_dim(void)
     memset(reply, 0, 20);
     reply[0] = 0xff;
     reply[2] = 3;
-    if (!ensure_target() || !sdp_program_dim(edm_dim_words))
+    // The memory request buffer is idle while executing a DIM command.
+    if (!ensure_target() || !sdp_program_dim(edm_dim_words, memory_requests, sizeof(memory_requests)))
         return 20;
     reply[0] = 0x2b;
     if (probe_edm(PROBE_WRITE_MISC, EDM_MISC_DBGER, 2, reply + 4) != 4 || reply[4] != 0x28)
