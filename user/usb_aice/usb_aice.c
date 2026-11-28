@@ -1,8 +1,10 @@
 #include <string.h>
 #include "fsusb.h"
-#include "DAP_config.h"
-#include "DAP.h"
 #include "../usb_bootloader/boot_config.h"
+
+#ifndef AICE_ENABLE_DIAGNOSTICS
+#define AICE_ENABLE_DIAGNOSTICS 0
+#endif
 
 /* USB setup request 0x5a reads the first bulk OUT packet since bus reset.
  * Byte 0 is the length. The remaining bytes are the payload. */
@@ -20,14 +22,13 @@ static uint8_t control_replies[][8] __attribute__((aligned(4))) = {
     {0x50, 0, 0, 2, 0, 1}, // 0x22: batch buffer information
 };
 static volatile uint8_t control_pending;
-static const uint8_t swd_probe_request[] = {0x80, 'S', 'W', 'D', 1};
 static const uint8_t sdp_probe_request[] = {0x80, 'S', 'D', 'P'};
 static volatile uint8_t sdp_probe_mode;
 static unsigned sdp_sample_early;
 static unsigned sdp_delay_cycles;
 static unsigned sdp_turnaround_cycles;
 static uint8_t target_probe_reply[10] __attribute__((aligned(4)));
-enum ProbeRequest { PROBE_IDLE, PROBE_ARM_SWD, PROBE_ANDES_SDP, PROBE_AICE_SCAN };
+enum ProbeRequest { PROBE_IDLE, PROBE_ANDES_SDP, PROBE_AICE_SCAN };
 static volatile enum ProbeRequest target_probe_pending;
 static volatile uint8_t target_probe_length;
 static uint32_t sdp_setup_readback;
@@ -39,49 +40,49 @@ static uint32_t profiled_scan_start;
 #define SDP_DISCONNECTED_POLL_TICKS (350847U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000000U))
 #define SDP_CONNECTED_POLL_TICKS (80U * (FUNCONF_SYSTEM_CORE_CLOCK / 100U))
 
-DAP_Data_t DAP_Data = {
-    .clock_delay = 100,
-    .swd_conf = {.turnaround = 1},
-};
-
-static void probe_arm_swd(void)
+/* PA2 is TCKC. PA3 is bidirectional TMSC. */
+static inline __attribute__((always_inline)) void sdp_drive_pins(unsigned level)
 {
-    static const uint8_t line_reset[7] = {255,255,255,255,255,255,255};
-    static const uint8_t select_swd[] = {0x9e,0xe7};
-    static const uint8_t idle = 0;
-    uint32_t dpidr = 0;
+    funDigitalWrite(PA2, level);
+    funDigitalWrite(PA3, level);
+    funPinMode(PA2, GPIO_ModeOut_PP_5mA);
+    funPinMode(PA3, GPIO_ModeOut_PP_5mA);
+}
 
-    PORT_SWD_SETUP();
-    SWJ_Sequence(56, line_reset);
-    SWJ_Sequence(16, select_swd);
-    SWJ_Sequence(56, line_reset);
-    SWJ_Sequence(8, &idle);
-    const uint8_t ack = SWD_Transfer(DAP_TRANSFER_RnW, &dpidr);
-    PORT_OFF();
+static inline void sdp_release_pins(void)
+{
+    funPinMode(PA2, GPIO_ModeIN_Floating);
+    funPinMode(PA3, GPIO_ModeIN_Floating);
+}
 
-    target_probe_reply[0] = 0x80;
-    target_probe_reply[1] = ack;
-    for (unsigned i = 0; i < sizeof(dpidr); ++i)
-        target_probe_reply[2 + i] = (uint8_t)(dpidr >> (8 * i));
+/* Preserve the clock padding used by the experimental SDP sequences. */
+static inline __attribute__((always_inline)) void sdp_delay(uint32_t count)
+{
+    __asm__ volatile(
+        "beqz %0, 1f\n\t"
+        "0: addi %0, %0, -1\n\t"
+        "bnez %0, 0b\n"
+        "1:"
+        : "+r"(count));
 }
 
 /* An OScan1 logical cycle sends inverted TDI, then TMS, then samples TDO.
  * Leave TMSC as an input for the entire TDO phase. */
 static unsigned sdp_clock(int drive)
 {
-    PIN_SWCLK_TCK_CLR();
+    funDigitalWrite(PA2, 0);
     if (drive < 0) {
-        PIN_SWDIO_OUT_DISABLE();
-        PIN_DELAY_SLOW(sdp_turnaround_cycles);
+        R32_PA_DIR &= ~(1U << 3);
+        sdp_delay(sdp_turnaround_cycles);
     } else {
-        PIN_SWDIO_OUT((unsigned)drive);
-        PIN_SWDIO_OUT_ENABLE();
+        funDigitalWrite(PA3, (unsigned)drive & 1U);
+        R32_PA_DIR |= 1U << 3;
     }
-    PIN_DELAY_SLOW(sdp_delay_cycles);
-    unsigned early = PIN_SWDIO_IN();
-    PIN_SWCLK_TCK_SET();
-    PIN_DELAY_SLOW(sdp_delay_cycles);
-    return sdp_sample_early ? early : PIN_SWDIO_IN();
+    sdp_delay(sdp_delay_cycles);
+    unsigned early = funDigitalRead(PA3);
+    funDigitalWrite(PA2, 1);
+    sdp_delay(sdp_delay_cycles);
+    return sdp_sample_early ? early : funDigitalRead(PA3);
 }
 
 static unsigned sdp_jtag_bit(unsigned tms, unsigned tdi)
@@ -96,11 +97,11 @@ static void sdp_escape(unsigned transitions, unsigned level)
     sdp_clock(level);
     for (unsigned i = 0; i < transitions; ++i) {
         level ^= 1U;
-        PIN_SWDIO_OUT(level);
-        PIN_DELAY_SLOW(sdp_delay_cycles);
+        funDigitalWrite(PA3, level & 1U);
+        sdp_delay(sdp_delay_cycles);
     }
-    PIN_SWCLK_TCK_CLR();
-    PIN_DELAY_SLOW(sdp_delay_cycles);
+    funDigitalWrite(PA2, 0);
+    sdp_delay(sdp_delay_cycles);
 }
 
 static void sdp_clock_activation_words(void)
@@ -125,7 +126,7 @@ static void sdp_short_activate(unsigned reset_edges, unsigned select_edges)
 static uint32_t sdp_read_idcode_ftdi_variant(unsigned micro, unsigned tap_reset, unsigned tdi,
                                             unsigned selection_edges, unsigned enter_idle)
 {
-    PIN_SWCLK_TCK_CLR();
+    funDigitalWrite(PA2, 0);
     if (micro) {
         sdp_escape(8, 1);
         for (unsigned i = 0; i < 25; ++i)
@@ -183,15 +184,15 @@ static uint32_t sdp_read_idcode(void)
 /* The high/low clock prefix shared by stock AICE pin setup and ID scans. */
 static void sdp_calibration_prefix(unsigned signal_with_clock_high)
 {
-    PIN_SWCLK_TCK_CLR();
-    PIN_SWDIO_OUT(0);
-    PIN_SWDIO_OUT_ENABLE();
-    PIN_DELAY_SLOW(sdp_delay_cycles);
+    funDigitalWrite(PA2, 0);
+    funDigitalWrite(PA3, 0);
+    R32_PA_DIR |= 1U << 3;
+    sdp_delay(sdp_delay_cycles);
     if (signal_with_clock_high) {
-        PIN_SWCLK_TCK_SET();
-        PIN_DELAY_SLOW(sdp_delay_cycles);
-        PIN_SWDIO_OUT(1);
-        PIN_DELAY_SLOW(sdp_delay_cycles);
+        funDigitalWrite(PA2, 1);
+        sdp_delay(sdp_delay_cycles);
+        funDigitalWrite(PA3, 1);
+        sdp_delay(sdp_delay_cycles);
     }
 
     for (unsigned i = 0; i < 230; ++i)
@@ -441,7 +442,7 @@ static void sdp_shift_tight(
         }
         sdp_tight_pad();
         if (extra_wait)
-            PIN_DELAY_SLOW(extra_wait);
+            sdp_delay(extra_wait);
         if (response_window) {
             // The stock scan stretches TMS to TDO before its first target response.
             const unsigned ticks = i == 124 ? 100 : i < 124 ? 50 : i == 125 ? 29 : 25;
@@ -786,8 +787,6 @@ static inline __attribute__((always_inline)) void sdp_shift_prepared(
     }
 }
 
-static void sdp_idle_pins(void);
-
 static inline __attribute__((always_inline)) unsigned sdp_rotated_pulse(
     uint32_t port, uint32_t driven, unsigned value, unsigned high)
 {
@@ -972,7 +971,7 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
     // All shifters consume each phase before storing its sample.
     uint8_t *samples = phases;
     unsigned setup_cycles = sdp_pack_scan_setup(phases);
-    if (turnaround & SDP_SCAN_STANDARD_DR) {
+    if (AICE_ENABLE_DIAGNOSTICS && (turnaround & SDP_SCAN_STANDARD_DR)) {
         // Preserve the stock reset clocks, then take the standard TAP path to Shift-DR.
         static const uint8_t enter_dr[] = {1, 3, 1, 0};
         setup_cycles = 161;
@@ -980,18 +979,18 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
         setup_cycles += sizeof(enter_dr);
     }
     unsigned count = setup_cycles + sdp_pack_id_clocks(phases + setup_cycles);
-    phases[count++] = (turnaround & SDP_SCAN_STANDARD_DR) ? 2 : 1;
+    phases[count++] = (AICE_ENABLE_DIAGNOSTICS && (turnaround & SDP_SCAN_STANDARD_DR)) ? 2 : 1;
     phases[count++] = 0;
 
-    if (turnaround & SDP_PROFILED_CLOCK) {
+    if (!AICE_ENABLE_DIAGNOSTICS || (turnaround & SDP_PROFILED_CLOCK)) {
         _Static_assert(total_cycles == sizeof(sdp_scan_clock_profiles) /
                        sizeof(sdp_scan_clock_profiles[0]), "SDP clock profile length");
         const uint32_t *profiles = sdp_scan_clock_profiles;
         if (turnaround & SDP_CLEAN_PREAMBLE_START)
-            sdp_idle_pins();
+            sdp_drive_pins(0);
         else
-            PORT_SWD_SETUP();
-        if (turnaround & SDP_FAST_CLOCK_DRIVE)
+            sdp_drive_pins(1);
+        if (AICE_ENABLE_DIAGNOSTICS && (turnaround & SDP_FAST_CLOCK_DRIVE))
             R32_PA_PD_DRV |= 1U << 2;
         const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
         const uint32_t driven = R32_PA_DIR;
@@ -1004,13 +1003,13 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
             sdp_replay_empty_scan();
             return 0;
         }
-        if (turnaround & (SDP_PHASE_PAD_ONE | SDP_PHASE_PAD_TWO)) {
+        if (AICE_ENABLE_DIAGNOSTICS && (turnaround & (SDP_PHASE_PAD_ONE | SDP_PHASE_PAD_TWO))) {
             sdp_empty_pulse(port, 0, 12, 8);
             if (turnaround & SDP_PHASE_PAD_TWO)
                 sdp_empty_pulse(port, 0, 12, 8);
         }
         const unsigned start_cycle = (turnaround & SDP_SHORT_SETUP) ? 124 : 0;
-        if (turnaround & SDP_ROTATE_READ_PHASE)
+        if (!AICE_ENABLE_DIAGNOSTICS || (turnaround & SDP_ROTATE_READ_PHASE))
             sdp_shift_rotated(phases, samples, count, turnaround & SDP_ROTATE_READ_EARLY);
         else if (turnaround & SDP_PREPARE_NEXT_PHASE)
             sdp_shift_prepared(phases + start_cycle, profiles + start_cycle, samples + start_cycle,
@@ -1020,7 +1019,7 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
                                count - start_cycle, turnaround);
     } else {
         if (activation) {
-            PORT_SWD_SETUP();
+            sdp_drive_pins(1);
             sdp_send_tight_preamble(signal_with_clock_high, 230, 12, turnaround, activation);
         } else if (fast_prefix) {
             sdp_send_tight_preamble(signal_with_clock_high, 230, 12, 0, NULL);
@@ -1032,20 +1031,12 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
     uint32_t idcode = 0;
     for (unsigned i = 0; i < id_bits; ++i)
         idcode |= (uint32_t)samples[setup_cycles + i] << i;
-    if (turnaround & SDP_TRACE_READBACK) {
+    if (AICE_ENABLE_DIAGNOSTICS && (turnaround & SDP_TRACE_READBACK)) {
         sdp_setup_readback = 0;
         for (unsigned i = 0; i < 32; ++i)
             sdp_setup_readback |= (uint32_t)samples[125 + i] << i;
     }
     return idcode;
-}
-
-static void sdp_idle_pins(void)
-{
-    funDigitalWrite(PA2, 0);
-    funDigitalWrite(PA3, 0);
-    funPinMode(PA2, GPIO_ModeOut_PP_5mA);
-    funPinMode(PA3, GPIO_ModeOut_PP_5mA);
 }
 
 // Stock AICE idles with TMSC low and repeats six unequal TCK pulses.
@@ -1103,9 +1094,9 @@ static void __attribute__((section(".highcode"))) sdp_empty_clocks_until(
             sdp_fixed_clock(8, 5);
             sdp_fixed_clock(8, 5);
         } else if (range == 3) {
-            PIN_SWCLK_TCK_SET();
+            funDigitalWrite(PA2, 1);
             sdp_hold_clock_high(70);
-            PIN_SWCLK_TCK_CLR();
+            funDigitalWrite(PA2, 0);
         } else {
             sdp_fixed_clock(22, 22);
         }
@@ -1153,14 +1144,14 @@ static void __attribute__((section(".highcode"))) sdp_empty_probe_tail(uint32_t 
             // The stock probe changes rate, then holds TCK high for about 6.8 us.
             sdp_empty_clocks_until(tail_start, 250, 1);
             sdp_empty_clocks_until(tail_start, 818, 3);
-            PIN_SWCLK_TCK_SET();
+            funDigitalWrite(PA2, 1);
             sdp_wait_from_edge(tail_start, 1508);
-            PIN_SWCLK_TCK_CLR();
+            funDigitalWrite(PA2, 0);
             __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
-            PIN_SWCLK_TCK_SET();
+            funDigitalWrite(PA2, 1);
             sdp_wait_from_edge(tail_start, edges[i]);
         } else if (i == 3) {
-            PIN_SWCLK_TCK_CLR();
+            funDigitalWrite(PA2, 0);
             sdp_empty_tail_fast_clocks();
             sdp_wait_from_edge(tail_start, edges[i]);
         } else if (i == 5) {
@@ -1172,7 +1163,7 @@ static void __attribute__((section(".highcode"))) sdp_empty_probe_tail(uint32_t 
         }
         funDigitalWrite(PA3, (i & 1U) == 0);
     }
-    PIN_SWCLK_TCK_SET();
+    funDigitalWrite(PA2, 1);
     sdp_wait_from_edge(SysTick->CNTL, 26100);
 }
 
@@ -1187,7 +1178,7 @@ static uint32_t scan_bp26(void)
     else
         scan |= SDP_REPLAY_EMPTY_SCAN;
     const uint32_t id = sdp_read_idcode_tight(1, 0, 1, scan, &activation);
-    sdp_idle_pins();
+    sdp_drive_pins(0);
     if (!was_connected && activation == 0 && id != BP26_IDCODE)
         sdp_empty_probe_tail(profiled_scan_start);
 
@@ -1232,10 +1223,10 @@ static void sdp_read_direct_ids(unsigned zero_clocks, unsigned extra_wait, unsig
 static uint32_t sdp_sample_released_data(unsigned level, unsigned bias)
 {
     static const uint16_t sample_intervals_us[] = {1, 9, 90, 900};
-    PIN_SWDIO_OUT(level);
-    PIN_SWDIO_OUT_ENABLE();
+    funDigitalWrite(PA3, level & 1U);
+    R32_PA_DIR |= 1U << 3;
     Delay_Us(10);
-    PIN_SWDIO_OUT_DISABLE();
+    R32_PA_DIR &= ~(1U << 3);
     if (bias == 1)
         R32_PA_PU |= 1U << 3;
     if (bias == 2)
@@ -1244,7 +1235,7 @@ static uint32_t sdp_sample_released_data(unsigned level, unsigned bias)
     uint32_t samples = 0;
     for (unsigned i = 0; i < sizeof(sample_intervals_us) / sizeof(sample_intervals_us[0]); ++i) {
         Delay_Us(sample_intervals_us[i]);
-        samples |= PIN_SWDIO_IN() << i;
+        samples |= funDigitalRead(PA3) << i;
     }
     R32_PA_PU &= ~(1U << 3);
     R32_PA_PD_DRV &= ~(1U << 3);
@@ -1254,14 +1245,14 @@ static uint32_t sdp_sample_released_data(unsigned level, unsigned bias)
 /* Exercise TCK before the scan, keeping the idle TMS level low. */
 static void __attribute__((section(".highcode"))) sdp_clock_idle(unsigned count, unsigned asymmetrical)
 {
-    PIN_SWCLK_TCK_CLR();
-    PIN_SWDIO_OUT(0);
-    PIN_SWDIO_OUT_ENABLE();
+    funDigitalWrite(PA2, 0);
+    funDigitalWrite(PA3, 0);
+    R32_PA_DIR |= 1U << 3;
     for (unsigned i = 0; i < count; ++i) {
-        PIN_SWCLK_TCK_SET();
+        funDigitalWrite(PA2, 1);
         if (asymmetrical)
-            PIN_DELAY_SLOW(14);
-        PIN_SWCLK_TCK_CLR();
+            sdp_delay(14);
+        funDigitalWrite(PA2, 0);
     }
 }
 
@@ -1269,7 +1260,7 @@ static void probe_andes_sdp(void)
 {
     unsigned mode = sdp_probe_mode - 1;
     if (mode < 101)
-        PORT_SWD_SETUP();
+        sdp_drive_pins(1);
     sdp_sample_early = mode & 1U;
     const unsigned fast = mode >= 16;
     sdp_delay_cycles = fast ? 0 : (mode & 4U) ? 10 : 100;
@@ -1352,7 +1343,7 @@ static void probe_andes_sdp(void)
         const unsigned select_edges = micro || (variant & 1U) ? 6 : 4;
         const unsigned tap_reset = variant & 1U;
         sdp_delay_cycles = 24;
-        PORT_SWD_SETUP();
+        sdp_drive_pins(1);
         first = sdp_read_idcode_ftdi_variant(micro, tap_reset, 1, select_edges, tap_reset);
         second = sdp_read_idcode_ftdi_variant(micro, tap_reset, 1, select_edges, tap_reset);
     } else if (mode >= 101) {
@@ -1432,7 +1423,7 @@ static void probe_andes_sdp(void)
         first = sdp_read_idcode_calibration(1);
         second = sdp_read_idcode_calibration(1);
     } else if (mode >= 26) {
-        PIN_SWCLK_TCK_CLR();
+        funDigitalWrite(PA2, 0);
         first = sdp_sample_released_data(0, mode - 26);
         second = sdp_sample_released_data(1, mode - 26);
     } else if (mode >= 8) {
@@ -1443,7 +1434,7 @@ static void probe_andes_sdp(void)
         first = sdp_read_idcode();
         second = sdp_read_idcode();
     }
-    PORT_OFF();
+    sdp_release_pins();
 
     target_probe_reply[0] = 0x80;
     const unsigned valid_id = first == second && first != UINT32_MAX && (first & 1U);
@@ -1469,7 +1460,7 @@ void aice_usb_reset(void)
     boot_state = BOOT_IDLE;
     target_probe_pending = PROBE_IDLE;
     target_probe_length = 0;
-    PORT_OFF();
+    sdp_release_pins();
     funDigitalWrite(BOOT_LED_PIN, 1);
     target_poll_interval = 0;
 }
@@ -1515,14 +1506,7 @@ void HandleDataOut(struct _USBState *ctx, int ep, uint8_t *data, int len)
         return;
     }
 
-    if (len == sizeof(swd_probe_request) &&
-        memcmp(data, swd_probe_request, sizeof(swd_probe_request)) == 0) {
-        if (boot_state == BOOT_IDLE && target_probe_pending == PROBE_IDLE && !target_probe_length)
-            target_probe_pending = PROBE_ARM_SWD;
-        return;
-    }
-
-    if (len == sizeof(sdp_probe_request) + 1 &&
+    if (AICE_ENABLE_DIAGNOSTICS && len == sizeof(sdp_probe_request) + 1 &&
         memcmp(data, sdp_probe_request, sizeof(sdp_probe_request)) == 0 &&
         data[4] >= 1 && data[4] <= 142) {
         if (boot_state == BOOT_IDLE && target_probe_pending == PROBE_IDLE && !target_probe_length) {
@@ -1544,9 +1528,7 @@ int main(void)
 {
     SystemInit();
     R16_PIN_ALTERNATE &= ~RB_PIN_DEBUG_EN;
-    // Preserve the probe's existing two target pins in high impedance.
-    funPinMode(PA2, GPIO_ModeIN_Floating);
-    funPinMode(PA3, GPIO_ModeIN_Floating);
+    sdp_release_pins();
     funDigitalWrite(BOOT_LED_PIN, 1);
     funPinMode(BOOT_LED_PIN, GPIO_ModeOut_PP_5mA);
     USBFSSetup();
@@ -1575,12 +1557,11 @@ int main(void)
                      USBFS_SendEndpointNEW(3, control_replies[control_pending - 1], 6, 0) == 0)
                 control_pending = 0;
             else if (boot_state == BOOT_IDLE && !control_pending && !USBFSCTX.endpoints[3].busy) {
-                if (target_probe_pending == PROBE_ARM_SWD) {
-                    probe_arm_swd();
-                    target_probe_length = 6;
-                } else if (target_probe_pending == PROBE_ANDES_SDP) {
+                if (AICE_ENABLE_DIAGNOSTICS && target_probe_pending == PROBE_ANDES_SDP) {
                     probe_andes_sdp();
                     target_probe_length = sizeof(target_probe_reply);
+                    last_target_poll = SysTick->CNTL;
+                    sdp_drive_pins(0);
                 } else if (target_probe_pending == PROBE_AICE_SCAN) {
                     const uint32_t id = scan_bp26();
                     // The count is encoded as count minus one, or 0xff for an empty chain.
@@ -1589,10 +1570,6 @@ int main(void)
                     for (unsigned i = 0; i < 4; ++i)
                         target_probe_reply[2 + i] = (uint8_t)(id >> (24 - 8 * i));
                     target_probe_length = 6;
-                }
-                if (target_probe_pending == PROBE_ARM_SWD || target_probe_pending == PROBE_ANDES_SDP) {
-                    last_target_poll = SysTick->CNTL;
-                    sdp_idle_pins();
                 }
                 target_probe_pending = PROBE_IDLE;
                 if (target_probe_length &&

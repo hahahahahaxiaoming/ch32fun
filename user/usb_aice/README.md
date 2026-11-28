@@ -1,11 +1,12 @@
 # CH570 BP26 AICE 原型
 
-本工程从 usb_daplink 复制，复用 CH570 USB FS 驱动和现有 Bootloader。STM32F103 是原 DAPLink 调试的目标板。本工程的适配器 MCU 为 CH570，APP 从 0x1000 启动。
+CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工程复用 CH570 USB FS 驱动和现有 Bootloader，APP 从 0x1000 启动。
 
 ## 编译和升级
 
 在本目录执行 make，产物为 build/CH570/usb_aice.bin。
 
+- `make AICE_DIAGNOSTICS=1` 另行生成 `build/CH570-diagnostics/usb_aice.bin`，包含 `80 SDP` 实验命令。升级脚本使用默认固件 `build/CH570/usb_aice.bin`。
 - **新版 AICE 或原 DAPLink APP**：双击 tools/upgrade_CH570.bat。脚本通过 USB 发出 BOOT 命令，收到应答后等待同一 USB 端口进入 HID Boot，写入 APP，再确认 AICE 重新枚举。新版 AICE 路径需要 PATH 中有 Python 3，并沿用 Windows 的 libusb-win32 驱动。
 - **已刷入的首版 AICE APP**：首版未实现 BOOT 命令，需先用 PA7/BOOT 键重新上电进入 HID Boot，上电后松开，再双击 tools/flash_CH570.bat（等同于执行 tools\upgrade_CH570.bat -BootMode）。这一步只需一次。Bootloader 空闲约 30 秒会返回 APP。
 - **预览**：两个批处理都支持 -DryRun，例如 tools\flash_CH570.bat -DryRun，可检查镜像路径、APP 标记和 USB 身份。升级时从电脑拔掉原装 AICE，以便选中唯一的 CH570 探针。
@@ -20,6 +21,7 @@
 - CH570 在 PA2（D6 时钟）和 PA3（D4 双向数据）上探测 BP26。未连接时约每 351 ms 探测一次，LED 亮。成功读取 ID `0x1000063D` 后 LED 熄灭，约每 800 ms 复查一次。
 - USB Bulk 命令 `00 0F 00` 会立即在板端重新扫描，通过 `0x83` 返回 6 字节。接板时实测返回 `00 00 10 00 06 3D`，与原装 AICE 的直连回包一致。空链按 OpenOCD 的 `0xFF` 计数标记返回。
 - 2026-11-28 在同一轮测试中连续发送五次扫描命令，USB 和 24 MHz D4/D6 录波均读到相同的 ID。数据保存在 `build/log/ch570-native-scan-20261128-192126/`。ICEman 完整初始化还需适配器控制与目标 EDM 访问。
+- 默认构建精简至 11,868 字节，静态 RAM 占用 10,304 字节。精简版接板复测了五次 USB 扫描、五次自动扫描以及软件跳转 HID Boot。波形和 USB 日志保存在 `build/log/ch570-slim-20261128-192751/`。
 
 ## 2026-11-16 版本查询验证
 
