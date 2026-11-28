@@ -27,8 +27,8 @@ static const uint8_t config_descriptor[] = {
     7,5,0x83,2,64,0,0,
 };
 static const uint8_t language[] = {4,3,9,4};
-static const struct { uint8_t len,type; uint16_t text[sizeof("BP26 AICE prototype")-1]; } product =
-    {sizeof(product),3,u"BP26 AICE prototype"};
+static const struct { uint8_t len,type; uint16_t text[sizeof("AndeShape AICE")-1]; } product =
+    {sizeof(product),3,u"AndeShape AICE"};
 
 static const struct descriptor_list_struct {
     uint32_t lIndexValue;

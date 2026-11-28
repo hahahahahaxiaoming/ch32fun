@@ -34,7 +34,7 @@ if not handle: raise SystemExit(usb.usb_strerror())
 try:
     name=c.create_string_buffer(128)
     index=found[0].contents.descriptor[15]
-    if usb.usb_get_string_simple(handle,index,name,len(name)) <= 0 or name.value != b'BP26 AICE prototype':
+    if usb.usb_get_string_simple(handle,index,name,len(name)) <= 0 or name.value != b'AndeShape AICE':
         raise SystemExit('Device is not the CH570 AICE prototype')
     if usb.usb_claim_interface(handle,0) < 0:
         raise SystemExit(usb.usb_strerror())
