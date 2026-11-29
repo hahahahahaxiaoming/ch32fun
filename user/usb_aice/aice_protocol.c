@@ -36,11 +36,12 @@ enum ProbeRequest {
     PROBE_IDLE, PROBE_ANDES_SDP, PROBE_AICE_SCAN, PROBE_READ_EDMSR, PROBE_READ_MISC,
     PROBE_WRITE_MISC, PROBE_WRITE_EDMSR, PROBE_READ_DTR, PROBE_READ_EDMSW_DTR,
     PROBE_EXECUTE_DIM, PROBE_PROGRAM_DIM, PROBE_TRIGGER_DIM, PROBE_WRITE_DTR, PROBE_WRITE_DTR_EDMSW,
-    PROBE_MEMORY_WORDS, PROBE_FAST_READ, PROBE_FAST_WRITE,
+    PROBE_READ_MEMORY_WORD, PROBE_MEMORY_WORDS, PROBE_FAST_READ, PROBE_FAST_WRITE,
 };
 static volatile enum ProbeRequest target_probe_pending;
 static volatile uint8_t target_probe_length;
 static volatile uint32_t edm_write_value;
+static volatile uint32_t single_word_address;
 static volatile uint32_t edm_dim_words[4];
 static volatile uint8_t edm_address;
 enum { FAST_HEADER_SIZE = 8, FAST_MAX_WORDS = 256 };
@@ -449,8 +450,13 @@ void aice_receive(const uint8_t *data, unsigned len)
     if (is_memory_access(data[0]) ||
         (len > 8 && memcmp(data, "\x28\x00\x00\x01", 4) == 0)) {
         if (target_probe_pending == PROBE_IDLE && !target_probe_length) {
-            memory_request_length = 0;
-            queue_memory_pack_packet(data, (unsigned)len);
+            if (data[0] == 0x26 && len == 8 && memory_request_size(data, len)) {
+                single_word_address = read_be32(data + 4);
+                target_probe_pending = PROBE_READ_MEMORY_WORD;
+            } else {
+                memory_request_length = 0;
+                queue_memory_pack_packet(data, (unsigned)len);
+            }
         }
         return;
     }
@@ -622,6 +628,8 @@ static uint8_t execute_target_probe(void)
         write_be32(target_probe_reply, connected ? 0x3e000000U : 0xff000000U);
         return 4;
     }
+    case PROBE_READ_MEMORY_WORD:
+        return probe_read_mem_word(single_word_address, target_probe_reply);
     case PROBE_MEMORY_WORDS:
         return probe_memory_words();
     case PROBE_FAST_READ:
