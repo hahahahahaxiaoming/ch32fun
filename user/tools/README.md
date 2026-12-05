@@ -1,4 +1,22 @@
-# CH570 USB 烧录工具
+# USB 烧录工具
+
+## CH32X033F8P6
+
+先编译 `usb_bootloader` 和所需应用的 `CH32X033` 目标，再运行对应脚本。
+
+| 应用 | 首次下载或完整恢复 | HID Boot 升级 |
+| --- | --- | --- |
+| AICE | [flash_factory_CH32X033.bat](../usb_aice/tools/flash_factory_CH32X033.bat) | [flash_CH32X033.bat](../usb_aice/tools/flash_CH32X033.bat) |
+| USB UART | [flash_factory_CH32X033_uart.bat](../usb_uart_bridge/tools/flash_factory_CH32X033_uart.bat) | [flash_CH32X033_uart.bat](../usb_uart_bridge/tools/flash_CH32X033_uart.bat) |
+
+- 首次下载时让板子进入芯片的原厂 USB ISP。脚本直接调用 WCH USB ISP DLL，将 Bootloader 与 APP 合并烧录到 `0x08000000`，APP 位于 `0x08001000`。
+- AICE 正常连接时，升级脚本通过 USB 请求进入 HID Boot，等同一 USB 端口切换完成后只更新 APP。这个流程需要新版 AICE APP、配套 Bootloader、Python 3 和 libusb-win32。旧 AICE APP 可按住 PA6 复位，再用 `flash_CH32X033.bat -BootMode` 手动更新。旧 Bootloader 需用原厂 ISP 首次下载脚本更新。
+- USB UART 升级继续按住 PA6 上电或复位，进入 `1209:B003` HID Boot 后运行升级脚本。Windows 上构建 minichlink 需要 `make` 和 MinGW-w64 GCC。
+- 四个脚本均支持 `-DryRun`。两个首次下载脚本也支持 `-ImageOnly`，只在对应 APP 的构建目录生成合并镜像。
+- `WCHISPTool_CH32Vxxx` 只需保留 `WCH55xISPDLL.dll` 和它直接依赖的 `CH343PT.DLL`。系统还需装有 WCH USB ISP 驱动提供的 32 位 `CH375DLL.DLL`。
+- PowerShell 首次下载使用 `flash_wch_isp.ps1 -TargetMcu CH32X033 -Mode aice`，升级使用 `flash_minichlink.ps1 -TargetMcu CH32X033 -Mode aice`。串口桥将 `-Mode aice` 换成 `-Mode uart`。省略 `-TargetMcu` 时使用 CH570。
+
+## CH570
 
 本目录供 `usb_daplink` 和 `usb_uart_bridge` 共用，支持 CH570 的 DAPLink、UART 和 RS485 三种固件。
 
@@ -6,7 +24,7 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| [flash_wch_isp.ps1](flash_wch_isp.ps1) | 通过 CH570 原厂 USB ISP 烧录。校验固件并生成合并镜像，Bootloader 位于 `0x0000`，APP 位于 `0x1000`。脚本默认擦除整个 CodeFlash，烧录后启动固件。 |
+| [flash_wch_isp.ps1](flash_wch_isp.ps1) | 根据 `-TargetMcu` 选择原厂 USB ISP 参数和 DLL。CH570 默认擦除整个 CodeFlash，并将 Bootloader 和 APP 分别写入 `0x0000`、`0x1000`，烧录后启动固件。 |
 | [flash_minichlink.ps1](flash_minichlink.ps1) | 调用仓库根目录下的 `minichlink\minichlink.exe`，通过本仓库的 HID Bootloader 将 APP 写入 `0x1000`。升级保留已有 Bootloader，固件校验由 `flash_wch_isp.ps1` 提供。 |
 | [WCH55xISPDLL.dll](WCHISPTool_CH57x-59x/WCH55xISPDLL.dll) | WCH 原厂 ISP 的 32 位 DLL，负责识别和烧录 USB ISP 设备。原厂脚本在需要时会自动切换到 32 位 Windows PowerShell。 |
 | [CONFIG_CH57X59X.WCH](WCHISPTool_CH57x-59x/CONFIG_CH57X59X.WCH) | WCHISPTool 随附的芯片系列配置文件。 |

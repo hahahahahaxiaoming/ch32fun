@@ -1,4 +1,4 @@
-ENTRY( Init )
+ENTRY(_sinit)
 
 MEMORY
 {

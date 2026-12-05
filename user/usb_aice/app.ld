@@ -1,4 +1,4 @@
-ENTRY(Init)
+ENTRY(_sinit)
 
 MEMORY
 {
@@ -12,8 +12,8 @@ SECTIONS
     {
         _sinit = .;
         KEEP(*(SORT_NONE(.init)))
-        /* The front-of-flash bootloader checks this word at 0x1014. */
-        . = 0x14;
+        /* CH32X033 stores its tag after the flash vectors. */
+        . = APP_VECTOR_OFFSET;
         LONG(APP_VECTOR_TAG)
         _einit = .;
     } >FLASH AT>FLASH

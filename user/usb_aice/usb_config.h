@@ -17,7 +17,13 @@
 #define FUSB_RESET_CALLBACK aice_usb_reset
 
 static const uint8_t device_descriptor[] = {
-    18,1,0,2,0,0,0,64, 0xfc,0x1c,0,0, 0,0,0,1,0,1
+    18,1,0,2,0,0,0,64, 0xfc,0x1c,0,0,
+#if defined(CH32X033)
+    0x30,0x03, /* USB device revision identifying the CH32X033 AICE firmware. */
+#else
+    0,0,
+#endif
+    0,1,0,1
 };
 static const uint8_t config_descriptor[] = {
     9,2,39,0,1,1,0,0x80,50,

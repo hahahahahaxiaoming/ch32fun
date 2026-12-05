@@ -39,11 +39,26 @@ static void boot_print_version(uint8_t reset_flag, int run_app) {
 
 static int app_present(void) {
     uint32_t first = *(volatile uint32_t *)BOOT_APP_ADDRESS;
-    /* SDK startup embeds a chip-specific word in the vector table. */
-    uint32_t vector_tag = *(volatile const uint32_t *)(BOOT_APP_ADDRESS + 0x14u);
+    /* The application linker places a chip-specific tag at this offset. */
+    uint32_t vector_tag = *(volatile const uint32_t *)(BOOT_APP_ADDRESS + BOOT_APP_VECTOR_OFFSET);
     return vector_tag == BOOT_APP_VECTOR_TAG &&
            ((first & 0x7f) == 0x6f || (first & 0xe003) == 0xa001);
 }
+
+#if defined(CH32X033)
+static void detach_usb(void) {
+    NVIC_DisableIRQ(USB_IRQn);
+    if (RCC->AHBPCENR & RCC_USBFS) {
+        USBFS->BASE_CTRL = USBFS_UC_RESET_SIE | USBFS_UC_CLR_ALL;
+        USBFS->BASE_CTRL = 0;
+        USBFS->INT_EN = 0;
+        USBFS->INT_FG = 0xff;
+    }
+    AFIO->CTLR &= ~(USB_IOEN | UDP_PUE_MASK | UDM_PUE_MASK);
+    GPIOC->CFGXR = (GPIOC->CFGXR & ~(0xfu << 4)) | (GPIO_CFGLR_IN_FLOAT << 4);
+    NVIC_ClearPendingIRQ(USB_IRQn);
+}
+#endif
 
 static void start_app(void) __attribute__((noreturn, noinline));
 static void start_app(void) {
@@ -52,36 +67,60 @@ static void start_app(void) {
     __asm__ volatile(ADD_ARCH_ZICSR "csrci mstatus, 8" ::: "memory");
     /* Normally USB has not been initialized on this reset path. Still leave
      * its interrupt source and PFIC state idle before the app replaces mtvec. */
+#if defined(CH32X033)
+    detach_usb();
+    funDigitalWrite(BOOT_BUTTON_PIN, 1);
+    funPinMode(BOOT_BUTTON_PIN, GPIO_CFGLR_IN_PUPD);
+#else
     NVIC_DisableIRQ(USB_IRQn);
     USBFS->INT_EN = 0;
     USBFS->INT_FG = 0xff;
     NVIC_ClearPendingIRQ(USB_IRQn);
+#endif
     /* ch32fun startup already enabled the free-running SysTick. */
     NVIC_DisableIRQ(SysTick_IRQn);
     SysTick->CTLR = 0;
+#if defined(CH32X033)
+    SysTick->CNTL = SysTick->CNTH = 0;
+    SysTick->CMPL = SysTick->CMPH = 0;
+#else
     SysTick->CNT = 0;
     SysTick->CMP = 0;
+#endif
     SysTick->SR = 0;
     NVIC_ClearPendingIRQ(SysTick_IRQn);
     __asm__ volatile("fence rw, rw\n fence.i\n li t0, %0\n jr t0\n" :: "i"(BOOT_APP_ADDRESS) : "t0", "memory");
     __builtin_unreachable();
 }
 
-/* Called by minichlink -b through the pointer at scratchpad[-4]. Always cold
- * restart; do not jump from a USB ISR/RAM stub into the SDK application. */
+/* Called by minichlink -b through the pointer at scratchpad[-4],
+ * from the foreground command loop. */
 void boot_usercode(void) __attribute__((noreturn));
 void boot_usercode(void) {
     /* Allow the final SET_REPORT status transaction to finish before detach. */
     Delay_Ms(50);
+#if defined(CH32X033)
+    if (!app_present()) {
+        /* Keep recovery available after a boot request with an invalid app. */
+        NVIC_SystemReset();
+        while (1) { }
+    }
+    detach_usb();
+#else
     USBFSReset();
     USBFS->INT_EN = 0;
     USBFS->INT_FG = 0xff;
     NVIC_ClearPendingIRQ(USB_IRQn);
+#endif
     /* Match the official IAP's detach interval before leaving USB mode. */
     Delay_Ms(10);
+#if defined(CH32X033)
+    start_app();
+#else
     R8_GLOB_RESET_KEEP = BOOT_RUN_APP_MARKER;
     SYS_SAFE_ACCESS(R8_RST_WDOG_CTRL |= 1;);
     while(1) { }
+#endif
 }
 
 void USBFS_InternalFinishSetup(void) {
@@ -107,7 +146,11 @@ static void process_loop(void) {
     uint32_t last_command = funSysTick32();
     while(1) {
         /* Feed an already-running IWDG, but never enable it here. */
+#if defined(CH32X033)
+        IWDG->CTLR = 0xaaaa;
+#else
         R32_IWDG_KR = 0xaaaa;
+#endif
         int32_t command = runwordpad;
         if(command) {
             last_command = funSysTick32();
@@ -115,6 +158,9 @@ static void process_loop(void) {
             runwordpad = 0;
         } else if(countdown > 0 && --countdown == 0) {
             typedef void (*stub_t)(uint32_t *, volatile int32_t *);
+#if defined(CH32X033)
+            __asm__ volatile("fence.i" ::: "memory");
+#endif
             ((stub_t)(scratchpad + 4))((uint32_t *)scratchpad, &runwordpad);
             last_command = funSysTick32();
         } else if(!BOOT_FORCE_STAY && !countdown &&
@@ -135,28 +181,56 @@ int main(void) {
     /* Sample the active-low recovery key before configuring the boot LED.
      * CH570 shares PA7: its external circuit must tolerate a pressed key
      * while this pin drives the active-high LED after entering USB mode. */
+#if defined(CH32X033)
+    const unsigned reset_flags = RCC->RSTSCKR;
+    const int software_request = (reset_flags & RCC_SFTRSTF) &&
+        BOOT_SOFT_REQUEST[0] == BOOT_SOFT_REQUEST_MAGIC &&
+        BOOT_SOFT_REQUEST[1] == ~BOOT_SOFT_REQUEST_MAGIC;
+    BOOT_SOFT_REQUEST[0] = 0;
+    BOOT_SOFT_REQUEST[1] = 0;
+    RCC->RSTSCKR |= RCC_RMVF;
+    SystemInit();
+    funGpioInitAll();
+    funDigitalWrite(BOOT_BUTTON_PIN, 1);
+    funPinMode(BOOT_BUTTON_PIN, GPIO_CFGLR_IN_PUPD);
+#else
     funPinMode(BOOT_BUTTON_PIN, GPIO_ModeIN_PU);
+#endif
     for(volatile int settle = 0; settle < 2000; settle++) __asm__ volatile("nop");
     int force_boot = !funDigitalRead(BOOT_BUTTON_PIN);
+#if defined(CH32X033)
+    int run_app = !BOOT_FORCE_STAY && !force_boot && !software_request && app_present();
+#else
     uint8_t marker = R8_GLOB_RESET_KEEP;
     if(marker == BOOT_REQUEST_MARKER || marker == BOOT_RUN_APP_MARKER)
         R8_GLOB_RESET_KEEP = 0;
     int run_app = !BOOT_FORCE_STAY && marker != BOOT_REQUEST_MARKER &&
                   (!force_boot || marker == BOOT_RUN_APP_MARKER) && app_present();
+#endif
 #if BOOT_LOG_ENABLE
     SystemInit();
     boot_print_version(reset_flag, run_app);
 #endif
     if(run_app) start_app();
     funDigitalWrite(BOOT_LED_PIN, 1);
+#if defined(CH32X033)
+    funPinMode(BOOT_LED_PIN, GPIO_CFGLR_OUT_2Mhz_PP);
+#else
     funPinMode(BOOT_LED_PIN, GPIO_ModeOut_PP_5mA);
-#if !BOOT_LOG_ENABLE
+#endif
+#if !BOOT_LOG_ENABLE && !defined(CH32X033)
     SystemInit();
 #endif
     boot_usercode_address = (uint32_t)boot_usercode;
     runwordpad = 0;
     /* Force a detectable detach after a factory-ISP software launch as well. */
+#if defined(CH32X033)
+    detach_usb();
+    RCC->APB1PCENR |= RCC_APB1Periph_PWR;
+    PWR->CTLR |= PWR_CTLR_PVDE;
+#else
     USBFSReset();
+#endif
     Delay_Ms(100);
 #if defined(CH570)
     /* PA0/PA1 are shared by the debug interface and USB D-/D+. */

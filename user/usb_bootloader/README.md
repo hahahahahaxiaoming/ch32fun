@@ -1,4 +1,12 @@
-# CH570 / CH592 USB Bootloader（CH592 固件兼容 CH591）
+# CH570 / CH592 / CH32X033 USB Bootloader（CH592 固件兼容 CH591）
+
+## CH32X033F8P6 配置
+
+- 运行 `make CH32X033`，生成 `build/CH32X033/usb_bootloader.bin`。首次用编程器写入用户 Flash 起点（物理地址 `0x08000000`，启动别名 `0x0000`）。Bootloader 占前 4 KiB，应用从 `0x1000` 启动，容量 58 KiB。
+- USB D− 为 PC16，D+ 为 PC17。系统使用内部 48 MHz 时钟。
+- PA6 同时用于低电平触发的恢复按键和高电平点亮的 LED。复位时先配置上拉输入；按住按键进入 HID Bootloader，随后 LED 常亮。按键到地串联约 1 kΩ，限制 PA6 输出高电平时按键闭合的电流。LED 可通过高输入阻抗的同相缓冲器驱动；直连 LED 时要实测松键电平达到 VIH。
+- 应用镜像在 `0x1100` 放置标记 `0xF033BDA9`，配套串口桥已带该标记。按住 PA6 复位进入 Bootloader 后，在串口桥目录运行 `make flash TARGET_MCU=CH32X033 MODE=uart`。该目标会构建配套 minichlink，写入应用，再断开 HID 并启动应用。
+- 新版 AICE APP 可通过 USB 命令发起软复位。Bootloader 在复位时读取并清除 SRAM 末尾的启动请求，随后进入 HID Boot。
 
 ## CH570 配置
 
@@ -40,11 +48,12 @@
 
 ## 编译
 
-在本目录运行 `make`，生成 CH570 固件和 CH591、CH592 共用的一份 CH592 固件：
+在本目录运行 `make`，生成 CH570 固件、CH32X033 固件和 CH591、CH592 共用的一份 CH592 固件。
 
 ```text
 build/CH570/usb_bootloader.bin   .hex / .elf / .map
 build/CH592/usb_bootloader.bin   .hex / .elf / .map
+build/CH32X033/usb_bootloader.bin   .hex / .elf / .map
 ```
 
 只编译 CH592 可使用 `make CH592` 或 `make build TARGET_MCU=CH592`，输出目录为 `build/CH592`。

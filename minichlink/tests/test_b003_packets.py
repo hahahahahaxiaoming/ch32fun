@@ -1,4 +1,4 @@
-"""Check real CH5xx streaming packet boundaries without a USB device."""
+"""Check real b003 flash packet boundaries without a USB device."""
 import os
 from pathlib import Path
 import subprocess
@@ -39,6 +39,20 @@ static void ch5xx_write_safe(void *dev, uint32_t addr, uint32_t value, int mode)
 static void ch5xx_flash_close(void *dev) { assert(total == expected); }
 static int CommitOp(struct B003FunProgrammerStruct *dev, int send, int receive) {
     if (!send) return 0; /* Initial resident-stub upload. */
+    struct InternalState *state = dev->internal;
+    if (state->target_chip->protocol == PROTOCOL_DEFAULT) {
+        uint32_t address, page_and_size;
+        memcpy(&address, dev->commandbuffer + 4, 4);
+        memcpy(&page_and_size, dev->commandbuffer + 12, 4);
+        assert(address == 0x08001000 + total && address % 256 == 0);
+        assert((page_and_size & 0xffff) == 256 && (page_and_size >> 16) == send);
+        assert(send > 0 && send % 256 == 0 && send <= dev->scratchpad_data_size);
+        for (int i = 0; i < send; i++)
+            assert(dev->commandbuffer[16+i] == (uint8_t)(total+i));
+        total += send; packets++;
+        if (send > largest) largest = send;
+        return 0;
+    }
     uint32_t end, size, key;
     memcpy(&end, dev->commandbuffer + 4, 4);
     memcpy(&size, dev->commandbuffer + 8, 4);
@@ -75,8 +89,20 @@ int main(void) {
     dev.scratchpad_data_size = 3968;
     assert(B003FunBlockWrite(&dev, 0x2001, image, expected) == -10);
     assert(B003FunBlockWrite(&dev, 0x2000, image, expected-1) == -10);
+    chip.protocol = PROTOCOL_DEFAULT;
+    state.target_chip_type = CHIP_CH32X03x;
+    state.sector_size = 256;
+    state.flash_unlocked = 1;
+    expected = 5632;
+    total = packets = largest = 0;
+    assert(B003FunBlockWrite(&dev, 0x08001000, image, expected) == 0);
+    assert(total == expected && packets == 2 && largest == 3840);
+    assert(B003FunBlockWrite(&dev, 0x08001001, image, expected) == -10);
+    assert(B003FunBlockWrite(&dev, 0x08001000, image, expected-1) == -10);
+    dev.scratchpad_data_size = 128;
+    assert(B003FunBlockWrite(&dev, 0x08001000, image, expected) == -10);
     free(image);
-    puts("CH5xx streaming page boundaries and payload integrity passed");
+    puts("CH5xx and CH32X033 page boundaries and payload integrity passed");
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

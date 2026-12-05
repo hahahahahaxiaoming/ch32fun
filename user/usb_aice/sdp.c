@@ -1,6 +1,7 @@
 #include <string.h>
 #include "ch32fun.h"
 #include "sdp.h"
+#include "sdp_gpio.h"
 #include "sdp_dim_profiles.h"
 #include "../usb_bootloader/boot_config.h"
 
@@ -22,19 +23,26 @@ static uint32_t transfer_led_tick;
 #define TRANSFER_LED_HALF_PERIOD (100U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
 #define TRANSFER_LED_IDLE_TIMEOUT (150U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
 
-/* PA2 is TCKC. PA3 is bidirectional TMSC. */
 static inline __attribute__((always_inline)) void sdp_drive_pins(unsigned level)
 {
-    funDigitalWrite(PA2, level);
-    funDigitalWrite(PA3, level);
+    sdp_clock_write(level);
+    sdp_data_write(level);
+#if defined(CH32X033)
+    sdp_set_direction(SDP_CLOCK_MASK | SDP_DATA_MASK);
+#else
     funPinMode(PA2, GPIO_ModeOut_PP_5mA);
     funPinMode(PA3, GPIO_ModeOut_PP_5mA);
+#endif
 }
 
 static inline void sdp_release_pins(void)
 {
+#if defined(CH32X033)
+    sdp_set_direction(0);
+#else
     funPinMode(PA2, GPIO_ModeIN_Floating);
     funPinMode(PA3, GPIO_ModeIN_Floating);
+#endif
 }
 
 /* Preserve the clock padding used by the experimental SDP sequences. */
@@ -52,19 +60,19 @@ static inline __attribute__((always_inline)) void sdp_delay(uint32_t count)
  * Leave TMSC as an input for the entire TDO phase. */
 static unsigned sdp_clock(int drive)
 {
-    funDigitalWrite(PA2, 0);
+    sdp_clock_write(0);
     if (drive < 0) {
-        R32_PA_DIR &= ~(1U << 3);
+        sdp_set_direction(sdp_direction() & ~SDP_DATA_MASK);
         sdp_delay(sdp_turnaround_cycles);
     } else {
-        funDigitalWrite(PA3, (unsigned)drive & 1U);
-        R32_PA_DIR |= 1U << 3;
+        sdp_data_write((unsigned)drive & 1U);
+        sdp_set_direction(sdp_direction() | SDP_DATA_MASK);
     }
     sdp_delay(sdp_delay_cycles);
-    unsigned early = funDigitalRead(PA3);
-    funDigitalWrite(PA2, 1);
+    unsigned early = ((SDP_PORT_IN & SDP_DATA_MASK) != 0);
+    sdp_clock_write(1);
     sdp_delay(sdp_delay_cycles);
-    return sdp_sample_early ? early : funDigitalRead(PA3);
+    return sdp_sample_early ? early : ((SDP_PORT_IN & SDP_DATA_MASK) != 0);
 }
 
 static unsigned sdp_jtag_bit(unsigned tms, unsigned tdi)
@@ -79,10 +87,10 @@ static void sdp_escape(unsigned transitions, unsigned level)
     sdp_clock(level);
     for (unsigned i = 0; i < transitions; ++i) {
         level ^= 1U;
-        funDigitalWrite(PA3, level & 1U);
+        sdp_data_write(level & 1U);
         sdp_delay(sdp_delay_cycles);
     }
-    funDigitalWrite(PA2, 0);
+    sdp_clock_write(0);
     sdp_delay(sdp_delay_cycles);
 }
 
@@ -108,7 +116,7 @@ static void sdp_short_activate(unsigned reset_edges, unsigned select_edges)
 static uint32_t sdp_read_idcode_ftdi_variant(unsigned micro, unsigned tap_reset, unsigned tdi,
                                             unsigned selection_edges, unsigned enter_idle)
 {
-    funDigitalWrite(PA2, 0);
+    sdp_clock_write(0);
     if (micro) {
         sdp_escape(8, 1);
         for (unsigned i = 0; i < 25; ++i)
@@ -166,14 +174,14 @@ static uint32_t sdp_read_idcode(void)
 /* The high/low clock prefix shared by stock AICE pin setup and ID scans. */
 static void sdp_calibration_prefix(unsigned signal_with_clock_high)
 {
-    funDigitalWrite(PA2, 0);
-    funDigitalWrite(PA3, 0);
-    R32_PA_DIR |= 1U << 3;
+    sdp_clock_write(0);
+    sdp_data_write(0);
+    sdp_set_direction(sdp_direction() | SDP_DATA_MASK);
     sdp_delay(sdp_delay_cycles);
     if (signal_with_clock_high) {
-        funDigitalWrite(PA2, 1);
+        sdp_clock_write(1);
         sdp_delay(sdp_delay_cycles);
-        funDigitalWrite(PA3, 1);
+        sdp_data_write(1);
         sdp_delay(sdp_delay_cycles);
     }
 
@@ -254,20 +262,20 @@ static inline __attribute__((always_inline)) unsigned sdp_activation_bit(
     uint32_t port, uint32_t driven, uint32_t released,
     unsigned value, unsigned sample, unsigned long_high)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
     const uint32_t output = port | (value ? data : 0);
     if (sample)
-        R32_PA_DIR = released;
-    R32_PA_OUT = output;
+        sdp_set_direction(released);
+    SDP_PORT_OUT = output;
     if (!sample)
-        R32_PA_DIR = driven;
+        sdp_set_direction(driven);
     __asm__ volatile(".rept 6\n\tnop\n\t.endr" ::: "memory");
-    R32_PA_OUT = output | clock;
+    SDP_PORT_OUT = output | clock;
     __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
     if (long_high)
         __asm__ volatile(".rept 13\n\tnop\n\t.endr" ::: "memory");
-    return sample ? (R32_PA_PIN & data) != 0 : value;
+    return sample ? (SDP_PORT_IN & data) != 0 : value;
 }
 
 /* The stock capture uses shorter TCK periods during the 230 high bits. */
@@ -275,38 +283,38 @@ static void __attribute__((section(".highcode"))) sdp_send_tight_preamble(
     unsigned signal_with_clock_high, unsigned high_clocks, unsigned zero_clocks,
     unsigned activation, uint8_t *samples)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t port = R32_PA_OUT & ~(clock | data);
-    R32_PA_OUT = port;
-    R32_PA_DIR |= data;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t port = SDP_PORT_OUT & ~(clock | data);
+    SDP_PORT_OUT = port;
+    sdp_set_direction(sdp_direction() | data);
     sdp_tight_pad();
     if (signal_with_clock_high) {
-        R32_PA_OUT = port | clock;
+        SDP_PORT_OUT = port | clock;
         sdp_tight_pad();
-        R32_PA_OUT = port | clock | data;
+        SDP_PORT_OUT = port | clock | data;
         sdp_tight_pad();
     }
 
     if (high_clocks)
-        R32_PA_OUT = port | data;
+        SDP_PORT_OUT = port | data;
     for (unsigned i = 0; i < high_clocks; ++i) {
         __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = port | clock | data;
+        SDP_PORT_OUT = port | clock | data;
         __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_CLR = clock;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
     }
-    R32_PA_OUT = port;
+    SDP_PORT_OUT = port;
     for (unsigned i = 0; i < zero_clocks; ++i) {
         sdp_tight_pad();
-        R32_PA_OUT = port | clock;
+        SDP_PORT_OUT = port | clock;
         sdp_tight_pad();
-        R32_PA_CLR = clock;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
     }
 
     if (activation & SDP_FAST_ACTIVATION) {
         const unsigned sample = (activation & SDP_SAMPLE_ACTIVATION) != 0;
-        const uint32_t driven = R32_PA_DIR;
+        const uint32_t driven = sdp_direction();
         const uint32_t released = driven & ~data;
         // Start with the four raw clocks. Compare driving or sampling at offsets 6, 9 and 12.
         sdp_activation_bit(port, driven, released, 1, 0, 0);
@@ -323,18 +331,18 @@ static void __attribute__((section(".highcode"))) sdp_send_tight_preamble(
         sdp_activation_bit(port, driven, released, 0, 0, 0);
         const unsigned late = sdp_activation_bit(port, driven, released, 0, sample, 1);
         sdp_activation_bit(port, driven, released, 1, 0, 0);
-        R32_PA_CLR = clock;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
         *samples = early | (middle << 1) | (late << 2);
         return;
     }
 
     for (unsigned i = 0; i < sizeof(calibration_preamble) - 1; ++i) {
-        const uint32_t bit = port | ((uint32_t)(calibration_preamble[i] - '0') << 3);
-        R32_PA_OUT = bit;
+        const uint32_t bit = port | ((uint32_t)(calibration_preamble[i] - '0') << SDP_DATA_PIN);
+        SDP_PORT_OUT = bit;
         sdp_tight_pad();
-        R32_PA_OUT = bit | clock;
+        SDP_PORT_OUT = bit | clock;
         sdp_tight_pad();
-        R32_PA_CLR = clock;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
     }
 }
 
@@ -348,27 +356,27 @@ static inline __attribute__((always_inline)) void sdp_wait_from_edge(uint32_t ed
 static inline __attribute__((always_inline)) uint8_t sdp_trace_read_phase(
     uint32_t clock, uint32_t data, uint32_t released, uint32_t output, unsigned trace_mode)
 {
-    uint8_t trace = (R32_PA_PIN & data) != 0;
+    uint8_t trace = (SDP_PORT_IN & data) != 0;
     if (!(trace_mode & 1U))
-        R32_PA_CLR = clock;
-    R32_PA_DIR = released;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
+    sdp_set_direction(released);
     if (trace_mode & 1U)
-        R32_PA_CLR = clock;
-    trace |= ((R32_PA_DIR & data) != 0) << 1;
-    trace |= ((R32_PA_PIN & data) != 0) << 2;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
+    trace |= ((sdp_direction() & data) != 0) << 1;
+    trace |= ((SDP_PORT_IN & data) != 0) << 2;
     if (trace_mode & 2U)
-        R32_PA_PD_DRV |= data;
+        sdp_pulldown(data, 1);
     else if (trace_mode & 16U)
-        R32_PA_PU |= data;
+        sdp_pullup(1);
     Delay_Us((trace_mode & 4U) ? 10 : 1);
-    trace |= ((R32_PA_PIN & data) != 0) << 3;
-    R32_PA_OUT = output | clock;
+    trace |= ((SDP_PORT_IN & data) != 0) << 3;
+    SDP_PORT_OUT = output | clock;
     sdp_tight_pad();
-    trace |= ((R32_PA_PIN & data) != 0) << 4;
+    trace |= ((SDP_PORT_IN & data) != 0) << 4;
     if (trace_mode & 2U)
-        R32_PA_PD_DRV &= ~data;
+        sdp_pulldown(data, 0);
     else if (trace_mode & 16U)
-        R32_PA_PU &= ~data;
+        sdp_pullup(0);
     return trace;
 }
 
@@ -377,30 +385,30 @@ static void sdp_shift_tight(
     const uint8_t *phases, uint8_t *samples, unsigned count, unsigned extra_wait,
     unsigned turnaround, uint8_t *trace, unsigned trace_mode)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t port = R32_PA_OUT & ~(clock | data);
-    const uint32_t released = R32_PA_DIR & ~data;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t port = SDP_PORT_OUT & ~(clock | data);
+    const uint32_t released = sdp_direction() & ~data;
     const uint32_t driven = released | data;
 
     for (unsigned i = 0; i < count; ++i) {
-        const uint32_t first = port | ((uint32_t)(phases[i] & 1U) << 3);
+        const uint32_t first = port | ((uint32_t)(phases[i] & 1U) << SDP_DATA_PIN);
         const uint32_t second = port | ((uint32_t)(phases[i] & 2U) << 2);
 
-        R32_PA_OUT = first;
-        R32_PA_DIR = driven;
+        SDP_PORT_OUT = first;
+        sdp_set_direction(driven);
         sdp_tight_pad();
-        R32_PA_OUT = first | clock;
+        SDP_PORT_OUT = first | clock;
         const unsigned response_window =
             (turnaround & SDP_EXTEND_RESPONSE_WINDOW) && i >= 122 && i <= 128;
         uint32_t edge = response_window ? SysTick->CNTL : 0;
         sdp_tight_pad();
 
-        R32_PA_OUT = second;
+        SDP_PORT_OUT = second;
         sdp_tight_pad();
         if (response_window && i >= 125)
             sdp_wait_from_edge(edge, i == 126 ? 75 : 50);
-        R32_PA_OUT = second | clock;
+        SDP_PORT_OUT = second | clock;
         if (response_window)
             edge = SysTick->CNTL;
         sdp_tight_pad();
@@ -415,12 +423,12 @@ static void sdp_shift_tight(
             continue;
         }
         if (turnaround & SDP_RELEASE_ON_HIGH) {
-            R32_PA_DIR = released;
+            sdp_set_direction(released);
             sdp_tight_pad();
-            R32_PA_CLR = clock;
+            SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
         } else {
-            R32_PA_CLR = clock;
-            R32_PA_DIR = released;
+            SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
+            sdp_set_direction(released);
         }
         sdp_tight_pad();
         if (extra_wait)
@@ -431,13 +439,13 @@ static void sdp_shift_tight(
             sdp_wait_from_edge(edge, ticks);
         }
         if (turnaround & SDP_SAMPLE_BEFORE_RISE)
-            samples[i] = (R32_PA_PIN & data) != 0;
-        R32_PA_OUT = second | clock;
+            samples[i] = (SDP_PORT_IN & data) != 0;
+        SDP_PORT_OUT = second | clock;
         sdp_tight_pad();
         if (!(turnaround & SDP_SAMPLE_BEFORE_RISE))
-            samples[i] = (R32_PA_PIN & data) != 0;
+            samples[i] = (SDP_PORT_IN & data) != 0;
     }
-    R32_PA_CLR = clock;
+    SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
 }
 
 static unsigned sdp_pack_scan_setup(uint8_t *phases)
@@ -493,13 +501,13 @@ static inline __attribute__((always_inline)) void sdp_hold_clock_high(unsigned t
 static inline __attribute__((always_inline)) void sdp_empty_pulse(
     uint32_t port, unsigned bit, unsigned high, unsigned low)
 {
-    const uint32_t level = port | ((bit & 1U) << 3);
-    R32_PA_OUT = level;
+    const uint32_t level = port | ((bit & 1U) << SDP_DATA_PIN);
+    SDP_PORT_OUT = level;
     __asm__ volatile(".rept %c0\n\tnop\n\t.endr" :: "i"(low) : "memory");
-    R32_PA_OUT = level | (1U << 2);
+    SDP_PORT_OUT = level | (SDP_CLOCK_MASK);
     __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
     sdp_hold_clock_high(high);
-    R32_PA_OUT = level;
+    SDP_PORT_OUT = level;
 }
 
 static void __attribute__((noinline, section(".highcode"))) sdp_empty_finish_cycle(
@@ -555,7 +563,7 @@ static void __attribute__((noinline, section(".highcode"))) sdp_empty_finish_cyc
 
 static void __attribute__((section(".highcode"))) sdp_replay_empty_scan(void)
 {
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
     // The no-target trace has 285 three-clock cycles. Drop TCK before advancing each loop.
     // Pulse arguments are D4, high ticks, and low ticks before the following pulse.
     __asm__ volatile(
@@ -581,9 +589,9 @@ static void __attribute__((section(".highcode"))) sdp_replay_empty_scan(void)
         ".purgem aice_empty_pulse\n"
         ".purgem aice_empty_hold\n"
         :
-        : [output] "r"(&R32_PA_OUT), [low_data] "r"(port),
-          [high_data] "r"(port | (1U << 3)), [low_data_clock] "r"(port | (1U << 2)),
-          [high_data_clock] "r"(port | (1U << 2) | (1U << 3))
+        : [output] "r"(&SDP_PORT_OUT), [low_data] "r"(port),
+          [high_data] "r"(port | (SDP_DATA_MASK)), [low_data_clock] "r"(port | (SDP_CLOCK_MASK)),
+          [high_data_clock] "r"(port | (SDP_CLOCK_MASK) | (SDP_DATA_MASK))
         : "t0", "t1", "t2", "memory");
     sdp_empty_finish_cycle(port, 3, 29, 10, 10);
     sdp_empty_finish_cycle(port, 6, 95, 12, 75);
@@ -611,49 +619,48 @@ static void __attribute__((section(".highcode"))) sdp_replay_empty_scan(void)
         ".purgem aice_empty_pulse\n"
         ".purgem aice_empty_hold\n"
         :
-        : [output] "r"(&R32_PA_OUT), [low_data] "r"(port),
-          [high_data] "r"(port | (1U << 3)), [low_data_clock] "r"(port | (1U << 2)),
-          [high_data_clock] "r"(port | (1U << 2) | (1U << 3))
+        : [output] "r"(&SDP_PORT_OUT), [low_data] "r"(port),
+          [high_data] "r"(port | (SDP_DATA_MASK)), [low_data_clock] "r"(port | (SDP_CLOCK_MASK)),
+          [high_data_clock] "r"(port | (SDP_CLOCK_MASK) | (SDP_DATA_MASK))
         : "t0", "t1", "t2", "memory");
     sdp_empty_finish_cycle(port, 0, 29, 10, 10);
     sdp_empty_finish_cycle(port, 0, 29, 10, 10);
     sdp_empty_finish_cycle(port, 3, 33, 10, 10);
     sdp_empty_finish_cycle(port, 6, 79, 10, 33);
-    R32_PA_OUT = port;
+    SDP_PORT_OUT = port;
 }
 
 #undef AICE_EMPTY_PULSE_ASM
 
 static unsigned __attribute__((noinline)) sdp_trace_handoff(unsigned turnaround)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    uint32_t trace = (R32_PA_DIR & data) != 0;
-    trace |= ((R32_PA_PIN & data) != 0) << 1;
+    const uint32_t data = SDP_DATA_MASK;
+    uint32_t trace = (sdp_direction() & data) != 0;
+    trace |= ((SDP_PORT_IN & data) != 0) << 1;
     if (turnaround & SDP_READ_PULLDOWN)
-        R32_PA_PD_DRV |= data;
+        sdp_pulldown(data, 1);
     if (turnaround & SDP_READ_PULLUP)
-        R32_PA_PU |= data;
-    trace |= ((R32_PA_PD_DRV & data) != 0) << 2;
-    trace |= ((R32_PA_PU & data) != 0) << 3;
+        sdp_pullup(1);
+    trace |= sdp_pulldown_enabled() << 2;
+    trace |= sdp_pullup_enabled() << 3;
 
     const uint32_t low_start = SysTick->CNTL;
     sdp_wait_from_edge(low_start, 100);
-    trace |= ((R32_PA_PIN & data) != 0) << 4;
+    trace |= ((SDP_PORT_IN & data) != 0) << 4;
     sdp_wait_from_edge(low_start, 800);
-    trace |= ((R32_PA_PIN & data) != 0) << 5;
-    R32_PA_SET = clock;
+    trace |= ((SDP_PORT_IN & data) != 0) << 5;
+    SDP_CLOCK_SET_REG = SDP_CLOCK_SET_VALUE;
     const uint32_t high_start = SysTick->CNTL;
-    trace |= ((R32_PA_PIN & data) != 0) << 6;
+    trace |= ((SDP_PORT_IN & data) != 0) << 6;
     sdp_wait_from_edge(high_start, 100);
-    trace |= ((R32_PA_PIN & data) != 0) << 7;
+    trace |= ((SDP_PORT_IN & data) != 0) << 7;
     sdp_wait_from_edge(high_start, 800);
-    const unsigned sample = (R32_PA_PIN & data) != 0;
+    const unsigned sample = (SDP_PORT_IN & data) != 0;
     trace |= sample << 8;
-    trace |= ((R32_PA_DIR & data) != 0) << 9;
-    R32_PA_CLR = clock;
-    R32_PA_PD_DRV &= ~data;
-    R32_PA_PU &= ~data;
+    trace |= ((sdp_direction() & data) != 0) << 9;
+    SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
+    sdp_pulldown(data, 0);
+    sdp_pullup(0);
     sdp_setup_readback = trace;
     return sample;
 }
@@ -662,33 +669,33 @@ static inline __attribute__((always_inline)) void sdp_shift_profiled(
     const uint8_t *phases, const uint32_t *profiles, uint8_t *samples,
     unsigned count, unsigned turnaround)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t port = R32_PA_OUT & ~(clock | data);
-    const uint32_t driven = R32_PA_DIR | data;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t port = SDP_PORT_OUT & ~(clock | data);
+    const uint32_t driven = sdp_direction() | data;
     const uint32_t released = driven & ~data;
     const unsigned release_high = turnaround & SDP_RELEASE_ON_HIGH;
     for (unsigned i = 0; i < count; ++i) {
-        const uint32_t first = port | ((uint32_t)(phases[i] & 1U) << 3);
+        const uint32_t first = port | ((uint32_t)(phases[i] & 1U) << SDP_DATA_PIN);
         const uint32_t second = port | ((uint32_t)(phases[i] & 2U) << 2);
         const uint32_t high = profiles[i];
         const unsigned second_high = (high >> 8) & 255U;
-        R32_PA_OUT = first;
-        R32_PA_DIR = driven;
+        SDP_PORT_OUT = first;
+        sdp_set_direction(driven);
         __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = first | clock;
+        SDP_PORT_OUT = first | clock;
         sdp_hold_clock_high((high & 255U) + 4U);
 
-        R32_PA_OUT = second;
+        SDP_PORT_OUT = second;
         __asm__ volatile(".rept 8\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = second | clock;
+        SDP_PORT_OUT = second | clock;
         sdp_hold_clock_high(second_high + 4U);
 
         if (release_high)
-            R32_PA_DIR = released;
-        R32_PA_CLR = clock;
+            sdp_set_direction(released);
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
         if (!release_high)
-            R32_PA_DIR = released;
+            sdp_set_direction(released);
         if ((turnaround & SDP_TRACE_HANDOFF) && i == 125) {
             samples[i] = sdp_trace_handoff(turnaround);
             continue;
@@ -698,24 +705,24 @@ static inline __attribute__((always_inline)) void sdp_shift_profiled(
             ((i >= 125 && i < 157) || (i >= 166 && i < 198));
         if (test_bias) {
             if (turnaround & SDP_READ_PULLDOWN)
-                R32_PA_PD_DRV |= data;
+                sdp_pulldown(data, 1);
             else
-                R32_PA_PU |= data;
+                sdp_pullup(1);
             if (turnaround & SDP_READ_LONG_SETTLE)
                 sdp_wait_from_edge(SysTick->CNTL, 100);
         }
         if (second_high >= 29)
             __asm__ volatile(".rept 11\n\tnop\n\t.endr" ::: "memory");
         __asm__ volatile(".rept 9\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = second | clock;
+        SDP_PORT_OUT = second | clock;
         sdp_hold_clock_high(high >> 16);
-        const uint32_t observed = R32_PA_PIN;
-        R32_PA_CLR = clock;
+        const uint32_t observed = SDP_PORT_IN;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
         if (test_bias) {
             if (turnaround & SDP_READ_PULLDOWN)
-                R32_PA_PD_DRV &= ~data;
+                sdp_pulldown(data, 0);
             else
-                R32_PA_PU &= ~data;
+                sdp_pullup(0);
         }
         samples[i] = (observed & data) != 0;
     }
@@ -725,13 +732,13 @@ static inline __attribute__((always_inline)) void sdp_shift_prepared(
     const uint8_t *phases, const uint32_t *profiles, uint8_t *samples,
     unsigned count, unsigned release_high, uint32_t port, uint32_t driven)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
     const uint32_t released = driven & ~data;
-    uint32_t first = port | ((uint32_t)(phases[0] & 1U) << 3);
-    R32_PA_OUT = first;
+    uint32_t first = port | ((uint32_t)(phases[0] & 1U) << SDP_DATA_PIN);
+    SDP_PORT_OUT = first;
     __asm__ volatile(".rept 4\n\tnop\n\t.endr" ::: "memory");
-    R32_PA_OUT = first | clock;
+    SDP_PORT_OUT = first | clock;
 
     for (unsigned i = 0; i < count; ++i) {
         const uint32_t high = profiles[i];
@@ -740,49 +747,48 @@ static inline __attribute__((always_inline)) void sdp_shift_prepared(
             sdp_hold_clock_high(first_high - 7U);
 
         const uint32_t second = port | ((uint32_t)(phases[i] & 2U) << 2);
-        R32_PA_OUT = second;
+        SDP_PORT_OUT = second;
         __asm__ volatile(".rept 8\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = second | clock;
+        SDP_PORT_OUT = second | clock;
         if (release_high)
-            R32_PA_DIR = released;
+            sdp_set_direction(released);
         const unsigned second_high = (high >> 8) & 255U;
         sdp_hold_clock_high(second_high);
-        R32_PA_CLR = clock;
+        SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
         if (!release_high)
-            R32_PA_DIR = released;
+            sdp_set_direction(released);
 
         // Prepare both levels for the following cycle while waiting for TDO.
         const unsigned more = i + 1 < count;
-        first = more ? port | ((uint32_t)(phases[i + 1] & 1U) << 3) : port;
+        first = more ? port | ((uint32_t)(phases[i + 1] & 1U) << SDP_DATA_PIN) : port;
         uint32_t next_rise = first | (more ? clock : 0);
         __asm__ volatile("" : "+r"(first), "+r"(next_rise) :: "memory");
         if (second_high >= 29U)
             __asm__ volatile(".rept 8\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = second | clock;
+        SDP_PORT_OUT = second | clock;
         sdp_hold_clock_high((high >> 16) + 5U);
-        const uint32_t observed = R32_PA_PIN;
-        R32_PA_OUT = first;
-        R32_PA_DIR = driven;
+        const uint32_t observed = SDP_PORT_IN;
+        SDP_PORT_OUT = first;
+        sdp_set_direction(driven);
         samples[i] = (observed & data) != 0;
         __asm__ volatile(".rept 4\n\tnop\n\t.endr" ::: "memory");
-        R32_PA_OUT = next_rise;
+        SDP_PORT_OUT = next_rise;
     }
 }
 
 static inline __attribute__((always_inline)) unsigned sdp_pulse_with_setup(
     uint32_t port, uint32_t driven, unsigned value, unsigned high, unsigned sample, unsigned setup)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t level = port | ((value & 1U) << 3);
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t level = port | ((value & 1U) << SDP_DATA_PIN);
     if (value < 2)
-        R32_PA_OUT = level;
-    R32_PA_DIR = value < 2 ? driven : (driven & ~data);
+        SDP_PORT_OUT = level;
+    sdp_set_direction(value < 2 ? driven : (driven & ~data));
     __asm__ volatile(".rept %c0\n\tnop\n\t.endr" :: "i"(setup) : "memory");
-    R32_PA_SET = clock;
+    SDP_CLOCK_SET_REG = SDP_CLOCK_SET_VALUE;
     sdp_hold_clock_high(high);
-    const uint32_t observed = sample ? R32_PA_PIN : 0;
-    R32_PA_CLR = clock;
+    const uint32_t observed = sample ? SDP_PORT_IN : 0;
+    SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
     return (observed & data) != 0;
 }
 
@@ -802,8 +808,8 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_rotated(
         {1, 1, 0}, {2, 1, 0}, {2, 0, 0}, {2, 0, 0}, {2, 1, 1},
         {2, 1, 0}, {1, 0, 2},
     };
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+    const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
     for (unsigned i = 0; i < count; ++i) {
         unsigned first, second, third;
         if (i <= 124) {
@@ -974,11 +980,11 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_edm(
     const uint8_t *pulses, unsigned count, unsigned first_bit, unsigned second_bit,
     uint32_t results[2])
 {
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+    const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
     uint32_t first = 0;
     uint32_t second = 0;
-    R32_PA_OUT = port;
+    SDP_PORT_OUT = port;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t pulse = pulses[i];
         const uint32_t bit = sdp_rotated_pulse(port, driven, pulse & 3U, pulse & ~3U, 1);
@@ -994,9 +1000,9 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_edm(
 static void __attribute__((noinline, section(".highcode"))) sdp_shift_memory_control(
     const uint8_t *pulses, unsigned count)
 {
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-    const uint32_t driven = R32_PA_DIR | (1U << 3);
-    R32_PA_OUT = port;
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+    const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
+    SDP_PORT_OUT = port;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t pulse = pulses[i];
         sdp_pulse_with_setup(port, driven, pulse & 3U, pulse & ~3U, 0, 1);
@@ -1006,8 +1012,8 @@ static void __attribute__((noinline, section(".highcode"))) sdp_shift_memory_con
 static uint8_t __attribute__((noinline, section(".highcode"))) sdp_send_stock_preamble(
     uint32_t port, uint32_t driven, unsigned direct)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
     const uint32_t released = driven & ~data;
     uint32_t first, second, third;
     __asm__ volatile(
@@ -1037,7 +1043,7 @@ static uint8_t __attribute__((noinline, section(".highcode"))) sdp_send_stock_pr
         "sw %[driven], 0(%[dir])\n"
         ".endif\n"
         "stock_wait 7\n"
-        "ori t1, \\level, 4\n"
+        "or t1, \\level, %[clock_mask]\n"
         "sw t1, 0(%[out])\n"
         "stock_wait \\high\n"
         "sw \\level, 0(%[out])\n"
@@ -1110,10 +1116,10 @@ static uint8_t __attribute__((noinline, section(".highcode"))) sdp_send_stock_pr
         ".purgem stock_high_pulse\n"
         ".purgem stock_wait\n"
         : [first] "=&r"(first), [second] "=&r"(second), [third] "=&r"(third)
-        : [out] "r"(&R32_PA_OUT), [dir] "r"(&R32_PA_DIR), [pin] "r"(&R32_PA_PIN),
-          [zero_low] "r"(port), [zero_high] "r"(port | clock),
+        : [out] "r"(&SDP_PORT_OUT), [dir] "r"(&SDP_DIRECTION_REG), [pin] "r"(&SDP_PORT_IN),
+          [clock_mask] "r"(clock), [zero_low] "r"(port), [zero_high] "r"(port | clock),
           [one_low] "r"(port | data), [one_high] "r"(port | clock | data),
-          [driven] "r"(driven), [released] "r"(released), [direct] "r"(direct)
+          [driven] "r"(sdp_direction_value(driven)), [released] "r"(sdp_direction_value(released)), [direct] "r"(direct)
         : "t0", "t1", "t2", "memory");
     return ((first & data) != 0) | (((second & data) != 0) << 1) | (((third & data) != 0) << 2);
 }
@@ -1147,9 +1153,9 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
         else
             sdp_drive_pins(1);
         if (AICE_ENABLE_DIAGNOSTICS && (turnaround & SDP_FAST_CLOCK_DRIVE))
-            R32_PA_PD_DRV |= 1U << 2;
-        const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-        const uint32_t driven = R32_PA_DIR;
+            sdp_pulldown(SDP_CLOCK_MASK, 1);
+        const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+        const uint32_t driven = sdp_direction();
         profiled_scan_start = SysTick->CNTL;
         if (turnaround & SDP_STOCK_PREAMBLE)
             *activation = sdp_send_stock_preamble(port, driven, turnaround & SDP_DIRECT_PREAMBLE);
@@ -1195,21 +1201,108 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
     return idcode;
 }
 
+#if AICE_USE_PIOC
+enum {
+    PIOC_CFG_OFFSET = 0x1c,
+    PIOC_RESULT_OFFSET = 0x1d,
+    PIOC_GATE = 1u << 0,
+    PIOC_RESET = 1u << 1,
+    PIOC_ROUTE_IO1 = 1u << 3,
+    PIOC_RESULT_READY = 1u << 6,
+    PIOC_RAM_ADDRESS = 0x20004000u,
+    PIOC_NOP = 0x0000,
+    PIOC_CLOCK_LOW = 0x410b,  /* BC PORT_IO, 1 */
+    PIOC_CLOCK_HIGH = 0x490b, /* BS PORT_IO, 1 */
+};
+
+#define PIOC_NOP_2 PIOC_NOP, PIOC_NOP
+#define PIOC_NOP_4 PIOC_NOP_2, PIOC_NOP_2
+#define PIOC_NOP_6 PIOC_NOP_4, PIOC_NOP_2
+#define PIOC_NOP_8 PIOC_NOP_4, PIOC_NOP_4
+#define PIOC_NOP_16 PIOC_NOP_8, PIOC_NOP_8
+#define PIOC_NOP_32 PIOC_NOP_16, PIOC_NOP_16
+#define PIOC_NOP_64 PIOC_NOP_32, PIOC_NOP_32
+
+/* RISC8B program, one instruction per word. Each clock edge takes one cycle. */
+static const uint16_t pioc_idle_program[] = {
+    PIOC_NOP,                       /* Address 0 is reserved. */
+    PIOC_CLOCK_LOW, 0x2302,         /* MOVA1F 2: IO1 output, IO0 input. */
+    PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_4, PIOC_CLOCK_LOW, PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_16, PIOC_NOP_2, PIOC_CLOCK_LOW, PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_16, PIOC_NOP_2, PIOC_CLOCK_LOW, PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_16, PIOC_NOP_8, PIOC_NOP_2, PIOC_CLOCK_LOW, PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_64, PIOC_NOP_16, PIOC_NOP_6, PIOC_NOP,
+    PIOC_CLOCK_LOW, PIOC_NOP_6,
+    PIOC_CLOCK_HIGH, PIOC_NOP_64, PIOC_NOP_64, PIOC_NOP_64, PIOC_NOP_8, PIOC_NOP_2,
+    0x2801, 0x101d,               /* MOVL 1; MOVA CTRL_RD: notify the host. */
+    0x000c,                       /* SLEEP, keeping the clock high. */
+};
+
+static uint8_t pioc_ready;
+
+static void sdp_pioc_init(void)
+{
+    volatile uint8_t *io = (volatile uint8_t *)PIOC_BASE;
+    volatile uint16_t *program = (volatile uint16_t *)PIOC_RAM_ADDRESS;
+    RCC->AHBPCENR |= RCC_AHBPeriph_IO2W;
+    AFIO->PCFR1 &= ~AFIO_PCFR1_PIOC_REMAP;
+    io[PIOC_CFG_OFFSET] = PIOC_RESET;
+    for (unsigned i = 0; i < sizeof(pioc_idle_program) / sizeof(pioc_idle_program[0]); ++i)
+        program[i] = pioc_idle_program[i];
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    pioc_ready = 1;
+}
+
+static unsigned sdp_pioc_idle_burst(void)
+{
+    if (!pioc_ready)
+        return 0;
+    /* USB bus reset releases both SDP pins from its ISR. Serialize hand-off. */
+    NVIC_DisableIRQ(USBFS_IRQn);
+    if (!(sdp_direction() & SDP_CLOCK_MASK)) {
+        NVIC_EnableIRQ(USBFS_IRQn);
+        return 0;
+    }
+    volatile uint8_t *io = (volatile uint8_t *)PIOC_BASE;
+    const uint32_t gpio = SDP_DIRECTION_REG;
+    (void)io[PIOC_RESULT_OFFSET];
+    sdp_clock_write(1);
+    SDP_DIRECTION_REG = (gpio & ~(0xfu << SDP_CLOCK_CFG_SHIFT)) |
+                         (GPIO_CFGLR_OUT_50Mhz_AF_PP << SDP_CLOCK_CFG_SHIFT);
+    io[PIOC_CFG_OFFSET] = PIOC_ROUTE_IO1 | PIOC_GATE;
+    const uint32_t start = funSysTick32();
+    while (!(io[PIOC_CFG_OFFSET] & PIOC_RESULT_READY) &&
+           (uint32_t)(funSysTick32() - start) < Ticks_from_Us(100)) {}
+    const unsigned completed = (io[PIOC_CFG_OFFSET] & PIOC_RESULT_READY) != 0;
+    (void)io[PIOC_RESULT_OFFSET];
+    SDP_DIRECTION_REG = gpio;
+    io[PIOC_CFG_OFFSET] = PIOC_RESET;
+    pioc_ready = completed;
+    NVIC_EnableIRQ(USBFS_IRQn);
+    return completed;
+}
+#endif
+
 // Stock AICE idles with TMSC low and repeats six unequal TCK pulses.
 void __attribute__((section(".highcode"))) sdp_idle_clock_burst(void)
 {
+#if AICE_USE_PIOC
+    if (sdp_pioc_idle_burst())
+        return;
+#endif
     __asm__ volatile(
         ".macro idle_pulse high\n"
-        "sw %[clock], 0(%[set])\n"
+        "sw %[set_value], 0(%[set])\n"
         ".rept \\high\n"
         "nop\n"
         ".endr\n"
-        "sw %[clock], 0(%[clear])\n"
+        "sw %[clear_value], 0(%[clear])\n"
         ".rept 6\n"
         "nop\n"
         ".endr\n"
         ".endm\n"
-        "sw %[clock], 0(%[clear])\n"
+        "sw %[clear_value], 0(%[clear])\n"
         ".rept 6\n"
         "nop\n"
         ".endr\n"
@@ -1219,21 +1312,22 @@ void __attribute__((section(".highcode"))) sdp_idle_clock_burst(void)
         "idle_pulse 26\n"
         "idle_pulse 87\n"
         // Keep TCK high while main checks for USB work and polls the timer.
-        "sw %[clock], 0(%[set])\n"
+        "sw %[set_value], 0(%[set])\n"
         ".rept 202\n"
         "nop\n"
         ".endr\n"
         ".purgem idle_pulse\n"
         :
-        : [clock] "r"(1U << 2), [set] "r"(&R32_PA_SET), [clear] "r"(&R32_PA_CLR)
+        : [set_value] "r"(SDP_CLOCK_SET_VALUE), [clear_value] "r"(SDP_CLOCK_CLEAR_VALUE),
+          [set] "r"(&SDP_CLOCK_SET_REG), [clear] "r"(&SDP_CLOCK_CLEAR_REG)
         : "memory");
 }
 
 static inline __attribute__((always_inline)) void sdp_fixed_clock(unsigned high, unsigned low)
 {
-    R32_PA_SET = 1U << 2;
+    SDP_CLOCK_SET_REG = SDP_CLOCK_SET_VALUE;
     __asm__ volatile(".rept %c0\n\tnop\n\t.endr" :: "i"(high) : "memory");
-    R32_PA_CLR = 1U << 2;
+    SDP_CLOCK_CLEAR_REG = SDP_CLOCK_CLEAR_VALUE;
     __asm__ volatile(".rept %c0\n\tnop\n\t.endr" :: "i"(low) : "memory");
 }
 
@@ -1250,9 +1344,9 @@ static void __attribute__((section(".highcode"))) sdp_empty_clocks_until(
             sdp_fixed_clock(8, 5);
             sdp_fixed_clock(8, 5);
         } else if (range == 3) {
-            funDigitalWrite(PA2, 1);
+            sdp_clock_write(1);
             sdp_hold_clock_high(70);
-            funDigitalWrite(PA2, 0);
+            sdp_clock_write(0);
         } else {
             sdp_fixed_clock(22, 22);
         }
@@ -1266,11 +1360,11 @@ static void __attribute__((section(".highcode"))) sdp_empty_tail_fast_clocks(voi
         "li t0, 46\n"
         "1:\n"
         ".rept 5\n"
-        "sw %[clock], 0(%[set])\n"
+        "sw %[set_value], 0(%[set])\n"
         ".rept 9\n"
         "nop\n"
         ".endr\n"
-        "sw %[clock], 0(%[clear])\n"
+        "sw %[clear_value], 0(%[clear])\n"
         ".rept 5\n"
         "nop\n"
         ".endr\n"
@@ -1278,7 +1372,8 @@ static void __attribute__((section(".highcode"))) sdp_empty_tail_fast_clocks(voi
         "addi t0, t0, -1\n"
         "bnez t0, 1b\n"
         :
-        : [clock] "r"(1U << 2), [set] "r"(&R32_PA_SET), [clear] "r"(&R32_PA_CLR)
+        : [set_value] "r"(SDP_CLOCK_SET_VALUE), [clear_value] "r"(SDP_CLOCK_CLEAR_VALUE),
+          [set] "r"(&SDP_CLOCK_SET_REG), [clear] "r"(&SDP_CLOCK_CLEAR_REG)
         : "t0", "memory");
 }
 
@@ -1300,14 +1395,14 @@ static void __attribute__((section(".highcode"))) sdp_empty_probe_tail(uint32_t 
             // The stock probe changes rate, then holds TCK high for about 6.8 us.
             sdp_empty_clocks_until(tail_start, 250, 1);
             sdp_empty_clocks_until(tail_start, 818, 3);
-            funDigitalWrite(PA2, 1);
+            sdp_clock_write(1);
             sdp_wait_from_edge(tail_start, 1508);
-            funDigitalWrite(PA2, 0);
+            sdp_clock_write(0);
             __asm__ volatile(".rept 5\n\tnop\n\t.endr" ::: "memory");
-            funDigitalWrite(PA2, 1);
+            sdp_clock_write(1);
             sdp_wait_from_edge(tail_start, edges[i]);
         } else if (i == 3) {
-            funDigitalWrite(PA2, 0);
+            sdp_clock_write(0);
             sdp_empty_tail_fast_clocks();
             sdp_wait_from_edge(tail_start, edges[i]);
         } else if (i == 5) {
@@ -1317,9 +1412,9 @@ static void __attribute__((section(".highcode"))) sdp_empty_probe_tail(uint32_t 
         } else {
             sdp_empty_clocks_until(tail_start, edges[i], 2);
         }
-        funDigitalWrite(PA3, (i & 1U) == 0);
+        sdp_data_write((i & 1U) == 0);
     }
-    funDigitalWrite(PA2, 1);
+    sdp_clock_write(1);
     sdp_wait_from_edge(SysTick->CNTL, 26100);
 }
 
@@ -1334,10 +1429,22 @@ void sdp_reset(void)
 
 void sdp_init(void)
 {
+#if defined(CH32X033)
+    funGpioInitAll();
+    AFIO->PCFR1 = (AFIO->PCFR1 & ~AFIO_PCFR1_SWJ_CFG) | AFIO_PCFR1_SWJ_CFG_DISABLE;
+#if AICE_USE_PIOC
+    sdp_pioc_init();
+#endif
+#else
     R16_PIN_ALTERNATE &= ~RB_PIN_DEBUG_EN;
+#endif
     sdp_release_pins();
     funDigitalWrite(BOOT_LED_PIN, 1);
+#if defined(CH32X033)
+    funPinMode(BOOT_LED_PIN, GPIO_CFGLR_OUT_2Mhz_PP);
+#else
     funPinMode(BOOT_LED_PIN, GPIO_ModeOut_PP_5mA);
+#endif
 }
 
 unsigned sdp_connected(void)
@@ -1457,40 +1564,40 @@ static inline __attribute__((always_inline)) uint32_t sdp_memory_triplet(
     uint32_t tdi, uint32_t tms, uint32_t driven, uint32_t released,
     unsigned target_hold, unsigned sample)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    R32_PA_OUT = tdi;
-    R32_PA_DIR = driven;
-    R32_PA_OUT = tdi | clock;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    SDP_PORT_OUT = tdi;
+    sdp_set_direction(driven);
+    SDP_PORT_OUT = tdi | clock;
     __asm__ volatile("nop" ::: "memory");
-    R32_PA_OUT = tms;
+    SDP_PORT_OUT = tms;
     __asm__ volatile("nop" ::: "memory");
-    R32_PA_OUT = tms | clock;
+    SDP_PORT_OUT = tms | clock;
     __asm__ volatile("nop" ::: "memory");
 
     // Release D4 after the two host phases and sample it on the third clock.
-    R32_PA_OUT = tms;
-    R32_PA_DIR = released;
-    R32_PA_OUT = tms | clock;
+    SDP_PORT_OUT = tms;
+    sdp_set_direction(released);
+    SDP_PORT_OUT = tms | clock;
     sdp_hold_clock_high(target_hold);
-    const uint32_t bit = sample ? (R32_PA_PIN & data) != 0 : 0;
-    R32_PA_OUT = tms;
+    const uint32_t bit = sample ? (SDP_PORT_IN & data) != 0 : 0;
+    SDP_PORT_OUT = tms;
     return bit;
 }
 
 static uint32_t __attribute__((noinline, section(".highcode"))) sdp_shift_memory_bits(
     const uint8_t *pulses, unsigned count, unsigned sample)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t port = R32_PA_OUT & ~(clock | data);
-    const uint32_t driven = R32_PA_DIR | data;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t port = SDP_PORT_OUT & ~(clock | data);
+    const uint32_t driven = sdp_direction() | data;
     const uint32_t released = driven & ~data;
     uint32_t echo = 0;
 
     for (unsigned i = 0; i < count; ++i, pulses += 3) {
-        const uint32_t tdi = port | ((pulses[0] & 1U) << 3);
-        const uint32_t tms = port | ((pulses[1] & 1U) << 3);
+        const uint32_t tdi = port | ((pulses[0] & 1U) << SDP_DATA_PIN);
+        const uint32_t tms = port | ((pulses[1] & 1U) << SDP_DATA_PIN);
         const uint32_t bit = sdp_memory_triplet(tdi, tms, driven, released, pulses[2] & ~3U, sample);
         echo = (echo >> 1) | (bit << 31);
     }
@@ -1501,22 +1608,22 @@ static uint32_t __attribute__((noinline, section(".highcode"))) sdp_shift_memory
     uint32_t input, uint32_t hold_mask, unsigned count, unsigned hold, unsigned last_hold,
     unsigned sample)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
-    const uint32_t port = R32_PA_OUT & ~(clock | data);
-    const uint32_t driven = R32_PA_DIR | data;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
+    const uint32_t port = SDP_PORT_OUT & ~(clock | data);
+    const uint32_t driven = sdp_direction() | data;
     const uint32_t released = driven & ~data;
     uint32_t result = 0;
 
     for (; count > 1; --count) {
-        const uint32_t tdi = port | ((input & 1U) << 3);
+        const uint32_t tdi = port | ((input & 1U) << SDP_DATA_PIN);
         const unsigned target_hold = hold + ((hold_mask & 1U) << 2);
         const uint32_t bit = sdp_memory_triplet(tdi, port, driven, released, target_hold, sample);
         result = (result >> 1) | (bit << 31);
         input >>= 1;
         hold_mask >>= 1;
     }
-    const uint32_t tdi = port | ((input & 1U) << 3);
+    const uint32_t tdi = port | ((input & 1U) << SDP_DATA_PIN);
     const uint32_t bit = sdp_memory_triplet(tdi, port, driven, released, last_hold, sample);
     return (result >> 1) | (bit << 31);
 }
@@ -1640,12 +1747,12 @@ unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count)
 static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
     uint32_t port, uint32_t driven, uint32_t value, unsigned start_write, unsigned wait_clocks)
 {
-    const uint32_t clock = 1U << 2;
-    const uint32_t data = 1U << 3;
+    const uint32_t clock = SDP_CLOCK_MASK;
+    const uint32_t data = SDP_DATA_MASK;
     const uint32_t released = driven & ~data;
     const uint32_t control_high = port | clock;
 
-    uint32_t level = port | ((value & 1U) << 3);
+    uint32_t level = port | ((value & 1U) << SDP_DATA_PIN);
     uint32_t level_high = level | clock;
     unsigned bits = 31;
 
@@ -1661,7 +1768,7 @@ static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
         "sw %[high], 0(%[out])\n"
         "srli %[value], %[value], 1\n"
         "andi %[level], %[value], 1\n"
-        "slli %[level], %[level], 3\n"
+        "slli %[level], %[level], %c[data_pin]\n"
         "or %[level], %[level], %[port]\n"
         "or %[level_high], %[level], %[clock]\n"
         "addi %[bits], %[bits], -1\n"
@@ -1669,9 +1776,9 @@ static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
         "sw %[port], 0(%[out])\n"
         : [level] "+&r"(level), [level_high] "+&r"(level_high),
           [value] "+&r"(value), [bits] "+&r"(bits)
-        : [port] "r"(port), [clock] "r"(clock), [high] "r"(control_high),
-          [out] "r"(&R32_PA_OUT), [dir] "r"(&R32_PA_DIR),
-          [driven] "r"(driven), [released] "r"(released)
+        : [data_pin] "i"(SDP_DATA_PIN), [port] "r"(port), [clock] "r"(clock), [high] "r"(control_high),
+          [out] "r"(&SDP_PORT_OUT), [dir] "r"(&SDP_DIRECTION_REG),
+          [driven] "r"(sdp_direction_value(driven)), [released] "r"(sdp_direction_value(released))
         : "memory");
 
     // Keep the longer boundary clock at the end of the 32-bit field.
@@ -1702,7 +1809,7 @@ static void sdp_enter_bus_data_scan(uint32_t port, uint32_t driven)
         0x09, 0x09, 0x08, 0x48, 0x04, 0x08, 0x21, 0x09, 0x04, 0x1c, 0x09,
         0x08, 0x1d, 0x04, 0x09, 0x54, 0x09, 0x44, 0x0d, 0x0c, 0x50,
     };
-    R32_PA_OUT = port;
+    SDP_PORT_OUT = port;
     for (unsigned i = 0; i < sizeof(setup); ++i)
         sdp_rotated_pulse(port, driven, setup[i] & 3U, setup[i] & ~3U, 0);
 }
@@ -1741,8 +1848,8 @@ unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count)
         return 0;
 
     note_target_transfer();
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+    const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
     sdp_enter_bus_data_scan(port, driven);
     // The initial scan returns stale data while the first read is issued.
     sdp_fastin_shift(port, driven, 1);
@@ -1763,8 +1870,8 @@ unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
         return 0;
 
     note_target_transfer();
-    const uint32_t port = R32_PA_OUT & ~((1U << 2) | (1U << 3));
-    const uint32_t driven = R32_PA_DIR | (1U << 3);
+    const uint32_t port = SDP_PORT_OUT & ~((SDP_CLOCK_MASK) | (SDP_DATA_MASK));
+    const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
     sdp_enter_bus_data_scan(port, driven);
 
     // Leave idle clocks for the bus cycle to settle between data scans.
@@ -1928,36 +2035,36 @@ static void sdp_read_direct_ids(unsigned zero_clocks, unsigned extra_wait, unsig
 static uint32_t sdp_sample_released_data(unsigned level, unsigned bias)
 {
     static const uint16_t sample_intervals_us[] = {1, 9, 90, 900};
-    funDigitalWrite(PA3, level & 1U);
-    R32_PA_DIR |= 1U << 3;
+    sdp_data_write(level & 1U);
+    sdp_set_direction(sdp_direction() | SDP_DATA_MASK);
     Delay_Us(10);
-    R32_PA_DIR &= ~(1U << 3);
+    sdp_set_direction(sdp_direction() & ~SDP_DATA_MASK);
     if (bias == 1)
-        R32_PA_PU |= 1U << 3;
+        sdp_pullup(1);
     if (bias == 2)
-        R32_PA_PD_DRV |= 1U << 3;
+        sdp_pulldown(SDP_DATA_MASK, 1);
 
     uint32_t samples = 0;
     for (unsigned i = 0; i < sizeof(sample_intervals_us) / sizeof(sample_intervals_us[0]); ++i) {
         Delay_Us(sample_intervals_us[i]);
-        samples |= funDigitalRead(PA3) << i;
+        samples |= ((SDP_PORT_IN & SDP_DATA_MASK) != 0) << i;
     }
-    R32_PA_PU &= ~(1U << 3);
-    R32_PA_PD_DRV &= ~(1U << 3);
+    sdp_pullup(0);
+    sdp_pulldown((SDP_DATA_MASK), 0);
     return samples;
 }
 
 /* Exercise TCK before the scan, keeping the idle TMS level low. */
 static void __attribute__((section(".highcode"))) sdp_clock_idle(unsigned count, unsigned asymmetrical)
 {
-    funDigitalWrite(PA2, 0);
-    funDigitalWrite(PA3, 0);
-    R32_PA_DIR |= 1U << 3;
+    sdp_clock_write(0);
+    sdp_data_write(0);
+    sdp_set_direction(sdp_direction() | SDP_DATA_MASK);
     for (unsigned i = 0; i < count; ++i) {
-        funDigitalWrite(PA2, 1);
+        sdp_clock_write(1);
         if (asymmetrical)
             sdp_delay(14);
-        funDigitalWrite(PA2, 0);
+        sdp_clock_write(0);
     }
 }
 
@@ -1970,9 +2077,9 @@ uint8_t sdp_run_diagnostic(unsigned mode, uint32_t ids[2])
     const unsigned fast = mode >= 16;
     sdp_delay_cycles = fast ? 0 : (mode & 4U) ? 10 : 100;
     if (mode >= 24 && mode < 26)
-        R32_PA_PD_DRV |= 1U << 3;
+        sdp_pulldown(SDP_DATA_MASK, 1);
     else if (fast && mode < 26 && (mode & 4U))
-        R32_PA_PU |= 1U << 3;
+        sdp_pullup(1);
 
     sdp_turnaround_cycles = 0;
     uint32_t first, second;
@@ -2128,7 +2235,7 @@ uint8_t sdp_run_diagnostic(unsigned mode, uint32_t ids[2])
         first = sdp_read_idcode_calibration(1);
         second = sdp_read_idcode_calibration(1);
     } else if (mode >= 26) {
-        funDigitalWrite(PA2, 0);
+        sdp_clock_write(0);
         first = sdp_sample_released_data(0, mode - 26);
         second = sdp_sample_released_data(1, mode - 26);
     } else if (mode >= 8) {

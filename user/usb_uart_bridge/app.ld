@@ -1,4 +1,4 @@
-ENTRY(Init)
+ENTRY(_sinit)
 
 MEMORY
 {
@@ -12,8 +12,8 @@ SECTIONS
     {
         _sinit = .;
         KEEP(*(SORT_NONE(.init)))
-        /* The front-of-flash bootloader checks this word at 0x1014. */
-        . = 0x14;
+        /* CH32X033 stores the tag after its flash interrupt vectors. */
+        . = APP_VECTOR_OFFSET;
         LONG(APP_VECTOR_TAG)
         _einit = .;
     } >FLASH AT>FLASH
@@ -71,7 +71,7 @@ SECTIONS
         . = ALIGN(4);
         PROVIDE(_edata = .);
     } >RAM AT>FLASH
-    ASSERT((InterruptVector & 0x3ff) == 0, "CH570 interrupt vector must be 1 KiB aligned")
+    ASSERT((InterruptVector & 0x3ff) == 0, "Interrupt vector must be 1 KiB aligned")
 
     .highcode :
     {

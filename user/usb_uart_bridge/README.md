@@ -2,7 +2,17 @@
 
 ## 芯片与接线
 
-使用 CH570（支持 CH570Q），默认串口参数为 `115200 8N1`。
+## CH32X033F8P6 UART 版
+
+- 运行 `make CH32X033`，生成 `build/CH32X033/uart/usb_uart.bin`，应用入口为 `0x1000`。
+- USB D− 为 PC16，D+ 为 PC17。USART3 重映射到 PC18（TX）和 PC19（RX），运行串口桥时这两个脚切换为串口。默认 `115200 8N1`，收发使用 DMA。主频固定 48 MHz，最高支持配置到 3 Mbaud。支持 8 位数据，或 7 位数据加奇偶校验，停止位支持 1 位和 2 位。
+- 1 M、1.5 M、2 M、3 Mbaud 的标称分频误差为 0。2.5 Mbaud 的标称实际值约为 2.526 Mbaud，分频误差约 +1.05%，实际值还受内部时钟精度影响。
+- PA6 高电平点亮，空闲时常亮。任一方向有数据时先灭约 50 ms，持续传输时闪烁，空闲后恢复常亮。
+- 首次用 [flash_factory_CH32X033_uart.bat](tools/flash_factory_CH32X033_uart.bat) 通过原厂 ISP 下载。后续按住 PA6 复位进入 HID Bootloader，用 [flash_CH32X033_uart.bat](tools/flash_CH32X033_uart.bat) 更新 APP。PA6 共用按键接线见 [CH32X033 Bootloader 配置](../usb_bootloader/README.md#ch32x033f8p6-配置)。
+
+## CH570 配置
+
+以下接线和烧录脚本适用于 CH570（支持 CH570Q），默认串口参数为 `115200 8N1`。
 
 | 信号 | 引脚 | 接线 |
 | --- | --- | --- |

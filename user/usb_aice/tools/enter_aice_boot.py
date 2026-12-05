@@ -1,4 +1,10 @@
 import ctypes as c
+import sys
+
+require_ch32x033 = sys.argv[1:] == ['--ch32x033']
+if sys.argv[1:] and not require_ch32x033:
+    raise SystemExit('Usage: enter_aice_boot.py [--ch32x033]')
+
 class Bus(c.Structure): pass
 class Device(c.Structure): pass
 Bus._pack_=Device._pack_=1
@@ -29,13 +35,15 @@ while bus:
         device=device.contents.next
     bus=bus.contents.next
 if len(found)!=1: raise SystemExit(f'Expected one AICE, found {len(found)}')
+if require_ch32x033 and bytes(found[0].contents.descriptor)[12:14] != b'\x30\x03':
+    raise SystemExit('AICE lacks the CH32X033 USB upgrade firmware. Use PA6 and -BootMode once.')
 handle=usb.usb_open(found[0])
 if not handle: raise SystemExit(usb.usb_strerror())
 try:
     name=c.create_string_buffer(128)
     index=found[0].contents.descriptor[15]
     if usb.usb_get_string_simple(handle,index,name,len(name)) <= 0 or name.value != b'AndeShape AICE':
-        raise SystemExit('Device is not the CH570 AICE prototype')
+        raise SystemExit('Device is not the AICE prototype')
     if usb.usb_claim_interface(handle,0) < 0:
         raise SystemExit(usb.usb_strerror())
     try:
@@ -44,7 +52,8 @@ try:
             raise SystemExit(f'BOOT write failed: {usb.usb_strerror()!r}')
         reply=c.create_string_buffer(2)
         if usb.usb_bulk_read(handle,0x83,reply,2,1500) != 2 or reply.raw != b'\x80\x00':
-            raise SystemExit('BOOT was not acknowledged. If running the first AICE build, use PA7 and -BootMode.')
+            key = 'PA6' if require_ch32x033 else 'PA7'
+            raise SystemExit(f'BOOT was not acknowledged. For an older firmware, use {key} and -BootMode.')
     finally:
         usb.usb_release_interface(handle,0)
 finally:

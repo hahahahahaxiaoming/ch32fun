@@ -1,5 +1,14 @@
 # CH570 BP26 AICE 原型
 
+## CH32X033F8P6
+
+- 运行 `make CH32X033`，生成 `build/CH32X033/usb_aice.bin`。应用从 `0x1000` 启动，搭配 [CH32X033 Bootloader](../usb_bootloader/README.md#ch32x033f8p6-配置)。首次用 [flash_factory_CH32X033.bat](tools/flash_factory_CH32X033.bat) 通过原厂 ISP 下载新版 Bootloader 和 APP。后续保持 AICE 正常连接，双击 [flash_CH32X033.bat](tools/flash_CH32X033.bat) 即可自动进 HID Boot 并更新 APP。手动恢复时按住 PA6 复位，再执行 `flash_CH32X033.bat -BootMode`。
+- PC18 接 SWDIO/TMSC，PC19 接 SWCLK/TCKC，USB D− 接 PC16，D+ 接 PC17。到目标板使用原有的 Andes SDP 帧。
+- PA6 高电平点亮，沿用 CH570 的状态逻辑。目标未连接时亮，连接且空闲时灭，传输时闪烁。
+- `AICE_USE_PIOC=1` 在 CH32X033 上默认开启。PIOC IO1 生成 PC19 的空闲时钟脉冲，事务中的数据驱动、换向和采样由 GPIO 执行。PIOC 超时后本次运行回退到 GPIO。用 `make CH32X033 AICE_USE_PIOC=0` 可构建纯 GPIO 对照版，产物在 `build/CH32X033-gpio`。
+
+## CH570
+
 CH570 通过 USB 提供 AICE 接口，通过 Andes 两线 SDP 调试 BP26。工程复用 CH570 USB FS 驱动和现有 Bootloader，APP 从 0x1000 启动。
 
 ## 工程结构

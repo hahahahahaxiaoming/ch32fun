@@ -10,49 +10,70 @@ BridgeStats bridge_stats;
 static volatile uint8_t in_active, need_zlp, out_paused;
 static volatile uint32_t rx_idle_ms;
 static uint8_t ready;
+#if defined(CH32X033)
+#define UART_TX_DMA DMA1_Channel2
+#define UART_RX_DMA DMA1_Channel3
+/* Service at least every millisecond. Even at 3 Mbaud, 8N1 is 300 bytes/ms. */
+#define UART_RX_DMA_SIZE 1024
+static uint8_t rx_dma_data[UART_RX_DMA_SIZE];
+static uint16_t rx_dma_read, tx_dma_count;
+#endif
 volatile uint32_t bridge_ticks_per_ms = FUNCONF_SYSTEM_CORE_CLOCK / 1000;
 
 #if !BRIDGE_RS485
-/* Activity LED: one flash at power-up, then blink while bytes move in either
- * direction. Continuous traffic keeps it blinking; a short quiet period ends
- * the blink so even a single byte produces a visible flash. */
+/* CH570 flashes at power-up and idles dark. CH32X033 idles lit.
+ * Either direction starts a visible change and sustained traffic blinks. */
 #define BRIDGE_LED_BOOT_MS 150
 #define BRIDGE_LED_QUIET_MS 120
 #define BRIDGE_LED_BLINK_MS 50
 static volatile uint8_t led_hold_ms;
-static uint8_t led_blink_ms, led_on, led_boot_ms;
+static uint8_t led_blink_ms, led_active;
+#if !defined(CH32X033)
+static uint8_t led_boot_ms;
+#endif
+
+static void led_write(uint8_t active) {
+#if defined(CH32X033)
+    funDigitalWrite(BRIDGE_LED_PIN, !active);
+#else
+    funDigitalWrite(BRIDGE_LED_PIN, active);
+#endif
+}
 
 static void led_activity(void) {
     if (!led_hold_ms) {
-        /* First byte of a burst: light up immediately, then blink. */
-        led_on = 1;
+        /* The first byte of a burst changes the LED immediately. */
+        led_active = 1;
         led_blink_ms = BRIDGE_LED_BLINK_MS;
-        funDigitalWrite(BRIDGE_LED_PIN, 1);
+        led_write(1);
     }
     led_hold_ms = BRIDGE_LED_QUIET_MS;
 }
 
 static void led_service(void) {
+#if !defined(CH32X033)
     if (led_boot_ms) {
         if (--led_boot_ms == 0) {
-            led_on = 0;
-            funDigitalWrite(BRIDGE_LED_PIN, 0);
+            led_active = 0;
+            led_write(0);
         }
         return;
     }
+#endif
     if (!led_hold_ms) return;
     if (--led_hold_ms == 0) {
-        led_on = 0;
-        funDigitalWrite(BRIDGE_LED_PIN, 0);
+        led_active = 0;
+        led_write(0);
         return;
     }
     if (--led_blink_ms) return;
-    led_on ^= 1;
-    funDigitalWrite(BRIDGE_LED_PIN, led_on);
+    led_active ^= 1;
+    led_write(led_active);
     led_blink_ms = BRIDGE_LED_BLINK_MS;
 }
 #endif
 
+#if !defined(CH32X033)
 typedef struct {
     uint32_t hz;
     SYS_CLKTypeDef source;
@@ -71,10 +92,16 @@ static const BridgeClock baud_clocks[] = {
     {16000000, CLK_SOURCE_HSE_16MHz},
 };
 
+#endif
+
 static struct {
+#if defined(CH32X033)
+    uint16_t ctlr1, ctlr2;
+#else
     const BridgeClock *clock;
-    uint16_t divisor;
     uint8_t lcr;
+#endif
+    uint16_t divisor;
 #if BRIDGE_RS485
     uint8_t frame_bits;
 #endif
@@ -121,6 +148,17 @@ void TMR1_IRQHandler(void) {
  * Each queue has one producer and one consumer; no shared read/modify count. */
 static void tx_fill(void) __attribute__((section(".srodata.bridge_tx"), noinline));
 static void tx_fill(void) {
+#if defined(CH32X033)
+    if (pending_line.divisor || tx_dma_count) return;
+    uint32_t count = ring_count(&tx);
+    if (!count) return;
+    uint32_t offset = tx.read & (UART_TX_BUF_SIZE - 1);
+    uint32_t contiguous = UART_TX_BUF_SIZE - offset;
+    tx_dma_count = count < contiguous ? count : contiguous;
+    UART_TX_DMA->MADDR = (uintptr_t)&tx_data[offset];
+    UART_TX_DMA->CNTR = tx_dma_count;
+    UART_TX_DMA->CFGR = DMA_CFGR1_MINC | DMA_CFGR1_DIR | DMA_CFGR1_TCIE | DMA_CFGR1_EN;
+#else
     uint8_t byte;
     if (pending_line.divisor) return;
 #if BRIDGE_RS485
@@ -135,6 +173,7 @@ static void tx_fill(void) {
 #if BRIDGE_RS485
     if (!ring_count(&tx) && rs485_active)
         rs485_timer_arm(rs485_frame_ticks);
+#endif
 #endif
 }
 
@@ -219,6 +258,7 @@ void bridge_usb_out(const uint8_t *data, unsigned len) {
     out_resume();
 }
 
+#if !defined(CH32X033)
 static const BridgeClock *select_baud_clock(uint32_t baud, uint16_t *divisor) {
     if (baud == 512000) {
         *divisor = 18;
@@ -274,8 +314,24 @@ static void switch_core_clock(SYS_CLKTypeDef source) {
     }
 }
 
+#endif
+
 static void apply_pending_line(void) {
     uint16_t div = pending_line.divisor;
+#if defined(CH32X033)
+    if (!div || (ready && !(BRIDGE_UART->STATR & USART_STATR_TC))) return;
+    BRIDGE_UART->CTLR1 = 0;
+    UART_RX_DMA->CFGR = 0;
+    BRIDGE_UART->BRR = div;
+    BRIDGE_UART->CTLR2 = pending_line.ctlr2;
+    (void)BRIDGE_UART->STATR;
+    (void)BRIDGE_UART->DATAR;
+    rx_dma_read = 0;
+    UART_RX_DMA->MADDR = (uintptr_t)rx_dma_data;
+    UART_RX_DMA->CNTR = UART_RX_DMA_SIZE;
+    UART_RX_DMA->CFGR = DMA_CFGR1_MINC | DMA_CFGR1_CIRC | DMA_CFGR1_PL_1 | DMA_CFGR1_EN;
+    bridge_stats.actual_baud = FUNCONF_SYSTEM_CORE_CLOCK / div;
+#else
     if (!div || (ready && !(BRIDGE_UART->LSR & RB_LSR_TX_ALL_EMP))) return;
 
 #if BRIDGE_RS485
@@ -299,25 +355,63 @@ static void apply_pending_line(void) {
     BRIDGE_UART->DIV = 1;
     BRIDGE_UART->DL = div;
     BRIDGE_UART->MCR = RB_MCR_INT_OE;
-    rx.read = rx.write = 0;
-    rx_idle_ms = 0;
-    need_zlp = 0;
     bridge_stats.actual_baud = clock->hz / 8 / div;
 #if BRIDGE_RS485
     rs485_bit_ticks = div * 8;
     rs485_frame_ticks = rs485_bit_ticks * pending_line.frame_bits;
 #endif
+#endif
+    rx.read = rx.write = 0;
+    rx_idle_ms = 0;
+    need_zlp = 0;
     pending_line.divisor = 0;
+#if defined(CH32X033)
+    BRIDGE_UART->CTLR1 = pending_line.ctlr1 | USART_CTLR1_UE | USART_CTLR1_TE | USART_CTLR1_RE;
+#else
     BRIDGE_UART->IER = RB_IER_TXD_EN | RB_IER_RECV_RDY | RB_IER_LINE_STAT;
+#endif
     if (ready && USBFSCTX.USBFS_DevConfig) {
         if (ring_count(&tx)) tx_fill();
         out_resume();
     }
 }
 
+#if defined(CH32X033)
+static void tx_dma_finish(void) {
+    UART_TX_DMA->CFGR = 0;
+    DMA1->INTFCR = DMA1_IT_GL2;
+    uint16_t sent = tx_dma_count - UART_TX_DMA->CNTR;
+    tx_dma_count = 0;
+    tx.read += sent;
+    bridge_stats.tx_bytes += sent;
+}
+#endif
+
+static void discard_tx(void) {
+#if defined(CH32X033)
+    if (tx_dma_count) tx_dma_finish();
+#else
+    BRIDGE_UART->IER &= ~RB_IER_THR_EMPTY;
+#endif
+    tx.read = tx.write;
+}
+
 int bridge_set_line_coding(const uint8_t *coding) {
     uint32_t baud = (uint32_t)coding[0] | ((uint32_t)coding[1] << 8) |
                     ((uint32_t)coding[2] << 16) | ((uint32_t)coding[3] << 24);
+#if defined(CH32X033)
+    unsigned frame_bits = coding[6] + (coding[5] != 0);
+    if (!baud || baud > FUNCONF_SYSTEM_CORE_CLOCK / 16 ||
+        coding[4] > 2 || coding[4] == 1 || coding[5] > 2 ||
+        (frame_bits != 8 && frame_bits != 9) || coding[6] > 8) return 0;
+    uint32_t div = (FUNCONF_SYSTEM_CORE_CLOCK + baud / 2) / baud;
+    if (div > UINT16_MAX) return 0;
+    pending_line.ctlr1 = (frame_bits == 9 ? USART_CTLR1_M : 0) |
+                         (coding[5] ? USART_CTLR1_PCE : 0) |
+                         (coding[5] == 1 ? USART_CTLR1_PS : 0);
+    pending_line.ctlr2 = coding[4] == 2 ? USART_CTLR2_STOP_1 : 0;
+    pending_line.divisor = div;
+#else
     if (!baud || coding[4] > 2 || coding[4] == 1 || coding[5] > 4 ||
         coding[6] < 5 || coding[6] > 8) return 0;
     uint16_t div;
@@ -331,9 +425,9 @@ int bridge_set_line_coding(const uint8_t *coding) {
 #if BRIDGE_RS485
     pending_line.frame_bits = 1 + coding[6] + (coding[5] != 0) + (coding[4] == 2 ? 2 : 1);
 #endif
+#endif
     /* Drop the old software TX queue, but let bytes already in UART finish. */
-    tx.read = tx.write;
-    BRIDGE_UART->IER &= ~RB_IER_THR_EMPTY;
+    discard_tx();
     if (ready && USBFSCTX.USBFS_DevConfig) {
         USBFS_SendNAK(2, 0);
         out_paused = 1;
@@ -351,10 +445,9 @@ void bridge_tick(void) {
     if (rx_idle_ms < 1000) rx_idle_ms++;
     if (ready && !USBFSCTX.USBFS_DevConfig) {
         in_active = need_zlp = 0;
-        tx.read = tx.write;
+        discard_tx();
         rx.read = rx.write;
         out_paused = 0;
-        BRIDGE_UART->IER &= ~RB_IER_THR_EMPTY;
         return;
     }
     out_resume();
@@ -363,6 +456,34 @@ void bridge_tick(void) {
 
 void bridge_capture_rx(void) __attribute__((section(".srodata.bridge_rx"), noinline));
 void bridge_capture_rx(void) {
+#if defined(CH32X033)
+    uint16_t status = BRIDGE_UART->STATR;
+    if (status & (USART_STATR_ORE | USART_STATR_FE | USART_STATR_NE | USART_STATR_PE)) {
+        (void)BRIDGE_UART->DATAR;
+        if (status & USART_STATR_ORE) bridge_stats.rx_overrun++;
+        if (status & USART_STATR_FE) bridge_stats.rx_frame_error++;
+        if (status & USART_STATR_PE) bridge_stats.rx_parity_error++;
+    }
+
+    uint16_t write = (UART_RX_DMA_SIZE - UART_RX_DMA->CNTR) & (UART_RX_DMA_SIZE - 1);
+    unsigned count = (write - rx_dma_read) & (UART_RX_DMA_SIZE - 1);
+    if (!count) return;
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    unsigned free = ring_free(&rx);
+    unsigned stored = count < free ? count : free;
+    uint32_t dest = rx.write;
+    uint8_t mask = (BRIDGE_UART->CTLR1 & (USART_CTLR1_PCE | USART_CTLR1_M)) == USART_CTLR1_PCE ?
+                   0x7f : 0xff;
+    for (unsigned i = 0; i < stored; i++)
+        rx_data[(dest + i) & (UART_RX_BUF_SIZE - 1)] =
+            rx_dma_data[(rx_dma_read + i) & (UART_RX_DMA_SIZE - 1)] & mask;
+    rx_dma_read = write;
+    rx.write = dest + stored;
+    bridge_stats.rx_bytes += count;
+    bridge_stats.rx_ring_overflow += count - stored;
+    rx_idle_ms = 0;
+    led_activity();
+#else
     uint8_t status = BRIDGE_UART->LSR;
     if (status & RB_LSR_OVER_ERR) bridge_stats.rx_overrun++;
     if (status & RB_LSR_FRAME_ERR) bridge_stats.rx_frame_error++;
@@ -390,20 +511,48 @@ void bridge_capture_rx(void) {
         led_activity();
 #endif
     }
+#endif
 }
 
 void BRIDGE_UART_HANDLER(void) __attribute__((interrupt, section(".srodata.bridge_irq")));
 void BRIDGE_UART_HANDLER(void) {
+#if defined(CH32X033)
+    if (!(DMA1->INTFR & DMA1_IT_TC2)) return;
+    tx_dma_finish();
+    tx_fill();
+    out_resume();
+#else
     /* Reading IIR acknowledges THR-empty. Keep USB work out of this ISR. */
     (void)BRIDGE_UART->IIR;
     bridge_capture_rx();
     if (BRIDGE_UART->IER & RB_IER_THR_EMPTY) tx_fill();
+#endif
 }
 
 void bridge_init(void) {
+#if defined(CH32X033)
+    funGpioInitAll();
+    RCC->APB1PCENR |= RCC_APB1Periph_USART3;
+    RCC->AHBPCENR |= RCC_AHBPeriph_DMA1;
+    /* Remap USART3 to PC18/PC19 and release those pins from SDI. */
+    AFIO->PCFR1 = (AFIO->PCFR1 & ~(AFIO_PCFR1_USART3_REMAP | AFIO_PCFR1_SWJ_CFG)) |
+                  AFIO_PCFR1_USART3_REMAP_0 | AFIO_PCFR1_SWJ_CFG_DISABLE;
+    const unsigned tx_shift = (UART_TX_PIN - 16u) * 4u;
+    const unsigned rx_shift = (UART_RX_PIN - 16u) * 4u;
+    GPIOC->CFGXR = (GPIOC->CFGXR & ~((0xfu << tx_shift) | (0xfu << rx_shift))) |
+                  (GPIO_CFGLR_OUT_10Mhz_AF_PP << tx_shift) |
+                  (GPIO_CFGLR_IN_FLOAT << rx_shift);
+    UART_TX_DMA->CFGR = 0;
+    UART_RX_DMA->CFGR = 0;
+    DMA1->INTFCR = DMA1_IT_GL2 | DMA1_IT_GL3;
+    UART_TX_DMA->PADDR = (uintptr_t)&BRIDGE_UART->DATAR;
+    UART_RX_DMA->PADDR = (uintptr_t)&BRIDGE_UART->DATAR;
+    BRIDGE_UART->CTLR3 = USART_CTLR3_DMAT | USART_CTLR3_DMAR;
+#else
     funDigitalWrite(UART_TX_PIN, 1);
     funPinMode(UART_RX_PIN, GPIO_ModeIN_PU);
     funPinMode(UART_TX_PIN, GPIO_ModeOut_PP_5mA);
+#endif
 #if BRIDGE_RS485
     funDigitalWrite(RS485_DIR_PIN, 0);
     funPinMode(RS485_DIR_PIN, GPIO_ModeOut_PP_5mA);
@@ -411,12 +560,17 @@ void bridge_init(void) {
     NVIC_SetPriority(TMR1_IRQn, 0);
     NVIC_EnableIRQ(TMR1_IRQn);
 #else
+#if defined(CH32X033)
+    led_write(0);
+    funPinMode(BRIDGE_LED_PIN, GPIO_CFGLR_OUT_2Mhz_PP);
+#else
     /* Power-up flash, serviced by the 1 ms tick. */
-    led_on = 1;
+    led_active = 1;
     led_blink_ms = BRIDGE_LED_BLINK_MS;
     led_boot_ms = BRIDGE_LED_BOOT_MS;
-    funDigitalWrite(BRIDGE_LED_PIN, 1);
+    led_write(1);
     funPinMode(BRIDGE_LED_PIN, GPIO_ModeOut_PP_5mA);
+#endif
 #endif
     const uint8_t coding[7] = {0x00, 0xc2, 0x01, 0, 0, 0, 8};
     bridge_set_line_coding(coding);

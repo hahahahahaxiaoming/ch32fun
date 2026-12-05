@@ -1,25 +1,31 @@
 param(
     [ValidateRange(0, 3600)][int]$TimeoutSeconds = 120,
-    [ValidateSet('daplink', 'uart', 'rs485')][string]$Mode,
+    [ValidateSet('daplink', 'uart', 'rs485', 'aice')][string]$Mode,
     [switch]$DetectOnly,
     [switch]$DryRun,
     [switch]$ImageOnly,
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+    [ValidateSet('CH570', 'CH32X033')][string]$TargetMcu = 'CH570'
 )
 
 $ErrorActionPreference = 'Stop'
 $userDirectory = Split-Path $PSScriptRoot -Parent
-$bootloaderPath = Join-Path $userDirectory 'usb_bootloader\build\CH570\usb_bootloader.bin'
+$isX033 = $TargetMcu -eq 'CH32X033'
+if ($Mode -and (($isX033 -and $Mode -notin @('aice', 'uart')) -or
+        (!$isX033 -and $Mode -eq 'aice'))) {
+    throw "Mode $Mode is not supported for $TargetMcu."
+}
+$bootloaderPath = Join-Path $userDirectory "usb_bootloader\build\$TargetMcu\usb_bootloader.bin"
 $appAddress = 0x1000
 
-function Get-Ch570Bootloader {
+function Get-Bootloader {
     if (!(Test-Path -LiteralPath $bootloaderPath -PathType Leaf)) {
-        throw "Missing $bootloaderPath. Build usb_bootloader for CH570 first."
+        throw "Missing $bootloaderPath. Build usb_bootloader for $TargetMcu first."
     }
     $boot = [IO.File]::ReadAllBytes($bootloaderPath)
     if ($boot.Length -lt 4 -or $boot.Length -gt $appAddress -or
         ([BitConverter]::ToUInt32($boot, 0) -band 0x7f) -ne 0x6f) {
-        throw "Invalid CH570 bootloader image: $bootloaderPath"
+        throw "Invalid $TargetMcu bootloader image: $bootloaderPath"
     }
     return ,$boot
 }
@@ -82,7 +88,42 @@ function Get-Ch570App([string]$Mode) {
     }
 }
 
-function Join-Ch570Firmware([byte[]]$Boot, [byte[]]$App) {
+function Get-Ch32X033App([string]$Mode) {
+    $tagOffset = 0x100
+    $appTag = [Convert]::ToUInt32('F033BDA9', 16)
+    if ($Mode -eq 'aice') {
+        $appPath = Join-Path $userDirectory 'usb_aice\build\CH32X033\usb_aice.bin'
+        $usbDescriptor = '12-01-00-02-00-00-00-40-FC-1C-00-00-30-03'
+    } else {
+        $appPath = Join-Path $userDirectory 'usb_uart_bridge\build\CH32X033\uart\usb_uart.bin'
+        $usbDescriptor = '12-01-00-02-02-02-00-40-86-1A-01-00'
+    }
+
+    if (!(Test-Path -LiteralPath $appPath -PathType Leaf)) {
+        throw "Missing $appPath. Build the $Mode firmware for CH32X033 first."
+    }
+    $app = [IO.File]::ReadAllBytes($appPath)
+    $entry = if ($app.Length -ge 4) { [BitConverter]::ToUInt32($app, 0) } else { 0 }
+    if ($app.Length -lt ($tagOffset + 4) -or $app.Length -gt 58KB -or
+        [BitConverter]::ToUInt32($app, $tagOffset) -ne $appTag -or
+        (($entry -band 0x7f) -ne 0x6f -and ($entry -band 0xe003) -ne 0xa001) -or
+        !([BitConverter]::ToString($app).Contains($usbDescriptor))) {
+        throw "Invalid CH32X033 $Mode APP image: $appPath"
+    }
+    Write-Host "CH32X033 $Mode APP: $appPath ($($app.Length) bytes), offset 0x1000"
+    [pscustomobject]@{
+        Path = $appPath
+        Bytes = $app
+        FactoryPath = Join-Path (Split-Path $appPath -Parent) "usb_$($Mode)_CH32X033_factory.bin"
+    }
+}
+
+function Get-App([string]$Mode) {
+    if ($isX033) { Get-Ch32X033App $Mode }
+    else { Get-Ch570App $Mode }
+}
+
+function Join-Firmware([byte[]]$Boot, [byte[]]$App) {
     $combined = New-Object byte[] ($appAddress + $App.Length)
     [Array]::Copy($Boot, $combined, $Boot.Length)
     for ($offset = $Boot.Length; $offset -lt $appAddress; $offset++) {
@@ -97,7 +138,7 @@ if ($ValidateOnly) {
     if (!$Mode -or $DetectOnly -or $DryRun -or $ImageOnly) {
         throw 'Use ValidateOnly with Mode and without other switches.'
     }
-    Get-Ch570App $Mode
+    Get-App $Mode
     return
 }
 
@@ -113,27 +154,42 @@ $EraseCodeFlash     = $true    # Enable only for Bootloader + APP factory downlo
 $ProtectBytes       = 0        # 0 disables address write protection, 0x1000 protects Bootloader.
 $DownloadBaud       = 1000000  # Vendor UART field. This script uses USB.
 
-if ($ResetPin -notin @('PA7', 'PA8')) { throw 'ResetPin must be PA7 or PA8.' }
-if ($ResetPinEnabled -and $ResetPin -eq 'PA7') {
-    throw 'PA7 is used by the bridge and cannot be enabled as external reset.'
-}
-if ($ProtectBytes -notin @(0, 0x1000)) {
-    throw 'ProtectBytes must be 0 or 0x1000 so the APP remains writable.'
+if (!$isX033) {
+    if ($ResetPin -notin @('PA7', 'PA8')) { throw 'ResetPin must be PA7 or PA8.' }
+    if ($ResetPinEnabled -and $ResetPin -eq 'PA7') {
+        throw 'PA7 is used by the bridge and cannot be enabled as external reset.'
+    }
+    if ($ProtectBytes -notin @(0, 0x1000)) {
+        throw 'ProtectBytes must be 0 or 0x1000 so the APP remains writable.'
+    }
 }
 if ($ImageOnly -and (!$Mode -or $DetectOnly -or $DryRun)) {
     throw 'Use ImageOnly with Mode and without DetectOnly or DryRun.'
 }
-if ($EraseCodeFlash -and !$Mode -and !$DetectOnly -and !$DryRun) {
-    throw 'Full CodeFlash erase requires a Bootloader + APP factory download.'
+if (!$Mode -and !$DetectOnly -and ($isX033 -or ($EraseCodeFlash -and !$DryRun))) {
+    throw 'Specify -Mode for a Bootloader + APP factory download.'
 }
 
-$profileLine = 3   # McuSer in the vendor chip list.
-$romLine = 0x13    # Family byte returned by the CH570 ROM ISP.
-$chipType = 0x70
-$ispDirectory = Join-Path $PSScriptRoot 'WCHISPTool_CH57x-59x'
+if ($isX033) {
+    $profileLine = 13
+    $romLine = 0x23
+    $chipType = 0x5a
+    $downloadAddress = '0x08000000'
+    $ispDirectory = Join-Path $PSScriptRoot 'WCHISPTool_CH32Vxxx'
+} else {
+    $profileLine = 3
+    $romLine = 0x13
+    $chipType = 0x70
+    $downloadAddress = '0x0000'
+    $ispDirectory = Join-Path $PSScriptRoot 'WCHISPTool_CH57x-59x'
+}
 $dll = Join-Path $ispDirectory 'WCH55xISPDLL.dll'
-if (!$ImageOnly -and !(Test-Path -LiteralPath $dll -PathType Leaf)) {
-    throw "Missing WCH USB ISP DLL: $dll"
+if (!$ImageOnly) {
+    $dependencies = @($dll)
+    if ($isX033) { $dependencies += Join-Path $ispDirectory 'CH343PT.DLL' }
+    foreach ($dependency in $dependencies) {
+        if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) { throw "Missing $dependency" }
+    }
 }
 
 if (!$DryRun -and !$ImageOnly -and [Environment]::Is64BitProcess) {
@@ -142,7 +198,7 @@ if (!$DryRun -and !$ImageOnly -and [Environment]::Is64BitProcess) {
         throw '32-bit Windows PowerShell is required by WCH55xISPDLL.dll.'
     }
     $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-                   '-TimeoutSeconds', $TimeoutSeconds)
+                   '-TimeoutSeconds', $TimeoutSeconds, '-TargetMcu', $TargetMcu)
     if ($Mode) { $childArgs += @('-Mode', $Mode) }
     if ($DetectOnly) { $childArgs += '-DetectOnly' }
     & $x86PowerShell @childArgs
@@ -150,13 +206,13 @@ if (!$DryRun -and !$ImageOnly -and [Environment]::Is64BitProcess) {
 }
 
 if (!$DetectOnly) {
-    $code = Get-Ch570Bootloader
+    $code = Get-Bootloader
     if ($Mode) {
-        $app = Get-Ch570App $Mode
-        $code = Join-Ch570Firmware $code $app.Bytes
+        $app = Get-App $Mode
+        $code = Join-Firmware $code $app.Bytes
         if (!$DryRun) {
             [IO.File]::WriteAllBytes($app.FactoryPath, $code)
-            Write-Host "Factory image: $($app.FactoryPath) (program at 0x0000)"
+            Write-Host "Factory image: $($app.FactoryPath) (program at $downloadAddress)"
         }
     }
 }
@@ -167,75 +223,67 @@ if ($DryRun) {
     if ($DetectOnly) {
         Write-Host 'Detection only. No flash write.'
     } else {
-        Write-Host "CH570 bootloader: $bootloaderPath at 0x0000"
-        if ($Mode) { Write-Host "CH570 factory image: $($app.FactoryPath) ($($code.Length) bytes)" }
+        Write-Host "$TargetMcu bootloader: $bootloaderPath at $downloadAddress"
+        if ($Mode) { Write-Host "$TargetMcu factory image: $($app.FactoryPath) ($($code.Length) bytes)" }
     }
-    Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
-    Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
+    if ($isX033) {
+        Write-Host 'CH32X033F8P USB profile. Restart after download.'
+    } else {
+        Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
+        Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
+    }
     exit 0
 }
 
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
+Add-Type -Path (Join-Path $PSScriptRoot 'wch_isp_native.cs')
 
-public static class BridgeWchIsp {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern IntPtr LoadLibrary(string path);
-    [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern int WCH55x_SetIspOption([In] byte[] options);
-    [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern byte WCH55x_EnumDevices([Out] byte[] devices, byte capacity,
-        ref byte line, ref byte type, ref uint extra);
-    [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern int WCH55x_GetIspDeviceInfor(int index, IntPtr record);
-    [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern int WCH55x_FlashProgramB(int index, [In] byte[] code, uint codeLength,
-        int codeSelected, IntPtr dataFlash, uint dataFlashLength, IntPtr reserved);
-    [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
-    public static extern int WCH55x_CloseDevice(int index);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate void LogCallback(int level, IntPtr message);
-    private static readonly LogCallback Log = (level, message) => {
-        string line = Marshal.PtrToStringUni(message);
-        if (!String.IsNullOrEmpty(line)) Console.WriteLine("[WCH/{0}] {1}", level, line);
-    };
-    public static int LogPointer() { return Marshal.GetFunctionPointerForDelegate(Log).ToInt32(); }
+$library = if ($isX033) {
+    # Resolve CH343PT.DLL in the selected vendor directory.
+    [BridgeWchIsp]::LoadLibraryEx($dll, [IntPtr]::Zero, 8)
+} else {
+    [BridgeWchIsp]::LoadLibrary($dll)
 }
-'@
-
-if ([BridgeWchIsp]::LoadLibrary($dll) -eq [IntPtr]::Zero) {
+if ($library -eq [IntPtr]::Zero) {
     $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     throw "Cannot load $dll (Windows error $errorCode)."
 }
 
-# WCH v3.8 USB profile, adapted from CH592F_DEMO/TOOLS/flash_usb.ps1.
-# The CH570 profile has no separate DataFlash image or erase setting.
 $options = New-Object byte[] 960
 $options[4] = $chipType
 $options[5] = $profileLine
-$options[6] = [byte]($ResetPin -eq 'PA7')
-$options[14] = [byte]$ResetPinEnabled
-$options[22] = [byte]$RunAfterDownload
-$options[42] = [byte]($ProtectBytes / 4KB)
-$options[48] = [byte]$CodeProtect
-$options[844] = [byte]$SerialNoButton
 $options[848] = 1 # Factory BOOT selection.
-$options[857] = [byte]$EraseCodeFlash
 $options[906] = 1 # USB profile.
-$options[930] = [byte]$IndependentWatchdog
+if ($isX033) {
+    # WCHISPTool CH32V V3.11 CH32X033F8P USB profile.
+    $options[22] = 1 # Restart after download.
+    $options[918] = 1
+    $options[922] = 1 # Reset on Stop.
+    $options[926] = 1 # Reset on Standby.
+    $options[930] = 1 # Software watchdog.
+    for ($index = 938; $index -le 941; ++$index) { $options[$index] = 0xff } # WRP0-WRP3.
+    $DownloadBaud = 115200
+} else {
+    # WCH v3.8 CH570 profile.
+    $options[6] = [byte]($ResetPin -eq 'PA7')
+    $options[14] = [byte]$ResetPinEnabled
+    $options[22] = [byte]$RunAfterDownload
+    $options[42] = [byte]($ProtectBytes / 4KB)
+    $options[48] = [byte]$CodeProtect
+    $options[844] = [byte]$SerialNoButton
+    $options[857] = [byte]$EraseCodeFlash
+    $options[930] = [byte]$IndependentWatchdog
+}
 [Array]::Copy([BitConverter]::GetBytes([BridgeWchIsp]::LogPointer()), 0, $options, 889, 4)
 [Array]::Copy([BitConverter]::GetBytes([uint32]$DownloadBaud), 0, $options, 955, 4)
 
 $capacity = 32
 $recordSize = 71
 if ([BridgeWchIsp]::WCH55x_SetIspOption($options) -eq 0) {
-    throw 'WCH USB ISP option initialization failed for CH570.'
+    throw "WCH USB ISP option initialization failed for $TargetMcu."
 }
 $devices = New-Object byte[] ($capacity * $recordSize)
 $timer = [Diagnostics.Stopwatch]::StartNew()
-Write-Host "Waiting for CH570 via USB ISP (up to ${TimeoutSeconds}s). Connect only the target board in factory ISP mode."
+Write-Host "Waiting for $TargetMcu via USB ISP (up to ${TimeoutSeconds}s). Connect only the target board in factory ISP mode."
 do {
     $line = [byte]0
     $type = [byte]0
@@ -246,29 +294,29 @@ do {
 } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
 
 if ($count -eq 0) {
-    throw 'No CH570 factory USB ISP device found. Hold the factory BOOT key while powering the board.'
+    throw "No $TargetMcu factory USB ISP device found. Hold the factory BOOT key while powering the board."
 }
 try {
     if ($count -ne 1) {
         throw 'Multiple USB ISP devices found. Disconnect all boards except the target.'
     }
     if ($line -ne $romLine -or $type -ne $chipType) {
-        throw "USB ISP did not confirm CH570 (line $line, type $type; expected $romLine, $chipType)."
+        throw "USB ISP did not confirm $TargetMcu (line $line, type $type; expected $romLine, $chipType)."
     }
     $handle = [Runtime.InteropServices.GCHandle]::Alloc($devices, [Runtime.InteropServices.GCHandleType]::Pinned)
     try {
         if ([BridgeWchIsp]::WCH55x_GetIspDeviceInfor(0, $handle.AddrOfPinnedObject()) -eq 0) {
-            throw 'Could not read CH570 USB ISP device information.'
+            throw "Could not read $TargetMcu USB ISP device information."
         }
     } finally {
         $handle.Free()
     }
-    Write-Host 'Detected CH570 in factory USB ISP.'
+    Write-Host "Detected $TargetMcu in factory USB ISP."
     if ($DetectOnly) { exit 0 }
 
-    if ($EraseCodeFlash) { Write-Host 'Full CodeFlash erase is enabled.' }
+    if (!$isX033 -and $EraseCodeFlash) { Write-Host 'Full CodeFlash erase is enabled.' }
     if ($Mode) {
-        Write-Host "Programming Bootloader at 0x0000 and $Mode APP at 0x1000 ($($code.Length) bytes)..."
+        Write-Host "Programming Bootloader and $Mode APP at offset 0x1000 from $downloadAddress ($($code.Length) bytes)..."
     } else {
         Write-Host "Programming $bootloaderPath at 0x0000 ($($code.Length) bytes)..."
     }

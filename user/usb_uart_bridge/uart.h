@@ -5,10 +5,16 @@
 #define UART_TX_BUF_SIZE 1024
 #define UART_RX_BUF_SIZE 2048
 #define UART_DEFAULT_BAUD 115200
+#if defined(CH32X033)
+#define BRIDGE_UART USART3
+#define BRIDGE_UART_IRQ DMA1_Channel2_IRQn
+#define BRIDGE_UART_HANDLER DMA1_Channel2_IRQHandler
+#else
 #define BRIDGE_UART UART1
 #define BRIDGE_UART_IRQ UART1_IRQn
 #define BRIDGE_UART_HANDLER UART1_IRQHandler
 #define BRIDGE_TIMER TMR
+#endif
 /* Debugger-visible counters, cumulative until reboot. */
 typedef struct {
     volatile uint32_t rx_bytes, tx_bytes;

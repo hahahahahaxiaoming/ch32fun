@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := all
 # CH591 uses the CH592 image; CH570 has its own RAM layout and pin configuration.
-SUPPORTED_MCUS := CH570 CH592
+SUPPORTED_MCUS := CH570 CH592 CH32X033
 ifeq ($(OS),Windows_NT)
 ifneq ($(shell where riscv-none-embed-gcc 2>nul),)
 PREFIX ?= riscv-none-embed
@@ -19,7 +19,7 @@ build: all
 endif
 else
 ifeq ($(filter $(TARGET_MCU),$(SUPPORTED_MCUS)),)
-$(error Use TARGET_MCU=CH570 or CH592; the CH592 image also supports CH591)
+$(error Use TARGET_MCU=CH570, CH592, or CH32X033)
 endif
 OUTPUT_DIR := build/$(TARGET_MCU)
 TARGET := $(OUTPUT_DIR)/usb_bootloader
@@ -28,6 +28,9 @@ ADDITIONAL_C_FILES := ../../extralibs/fsusb.c
 EXTRA_CFLAGS += -D$(TARGET_MCU)
 ifeq ($(TARGET_MCU),CH570)
 LDFLAGS += -Wl,--defsym=BOOT_RAM_SIZE=12288
+else ifeq ($(TARGET_MCU),CH32X033)
+TARGET_MCU_PACKAGE ?= CH32X033F8P6
+LDFLAGS += -Wl,--defsym=BOOT_RAM_SIZE=20464
 else
 LDFLAGS += -Wl,--defsym=BOOT_RAM_SIZE=26624
 endif

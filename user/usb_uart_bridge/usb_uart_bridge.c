@@ -56,13 +56,20 @@ int main(void) {
     NVIC_SetPriority(USB_IRQn, 0);
     NVIC_SetPriority(BRIDGE_UART_IRQ, 0);
     NVIC_SetPriority(SysTick_IRQn, 0);
+#if defined(CH570)
     R16_PIN_ALTERNATE &= ~RB_PIN_DEBUG_EN;
+#endif
     bridge_init();
     SysTick->CTLR = 0;
     SysTick->CNT = 0;
     SysTick->CMP = bridge_ticks_per_ms - 1;
+    SysTick->SR = 0;
     SysTick->CTLR = SYSTICK_CTLR_STE | SYSTICK_CTLR_STIE | SYSTICK_CTLR_STCLK;
     NVIC_EnableIRQ(SysTick_IRQn);
+#if defined(CH32X033)
+    RCC->APB1PCENR |= RCC_APB1Periph_PWR;
+    PWR->CTLR |= PWR_CTLR_PVDE;
+#endif
     USBFSSetup();
     while (1) __asm__ volatile("wfi");
 }
