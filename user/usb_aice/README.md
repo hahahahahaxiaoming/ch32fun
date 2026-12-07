@@ -5,7 +5,8 @@
 - 运行 `make CH32X033`，生成 `build/CH32X033/usb_aice.bin`。应用从 `0x1000` 启动，搭配 [CH32X033 Bootloader](../usb_bootloader/README.md#ch32x033f8p6-配置)。首次用 [flash_factory_CH32X033.bat](tools/flash_factory_CH32X033.bat) 通过原厂 ISP 下载新版 Bootloader 和 APP。后续保持 AICE 正常连接，双击 [flash_CH32X033.bat](tools/flash_CH32X033.bat) 即可自动进 HID Boot 并更新 APP。手动恢复时按住 PA6 复位，再执行 `flash_CH32X033.bat -BootMode`。
 - PC18 接 SWDIO/TMSC，PC19 接 SWCLK/TCKC，USB D− 接 PC16，D+ 接 PC17。到目标板使用原有的 Andes SDP 帧。
 - PA6 高电平点亮，沿用 CH570 的状态逻辑。目标未连接时亮，连接且空闲时灭，传输时闪烁。
-- `AICE_USE_PIOC=1` 在 CH32X033 上默认开启。PIOC IO1 生成 PC19 的空闲时钟脉冲，事务中的数据驱动、换向和采样由 GPIO 执行。PIOC 超时后本次运行回退到 GPIO。用 `make CH32X033 AICE_USE_PIOC=0` 可构建纯 GPIO 对照版，产物在 `build/CH32X033-gpio`。
+- `AICE_USE_PIOC=1` 在 CH32X033 上默认开启。PIOC 生成 PC19 的空闲时钟，并接管 `0x2F fastout` 与 `0x27 fastin` 每字前 31 位的时钟、数据、换向和采样。字尾长时钟和总线更新等待由 GPIO 执行。`0x26`、`0x2E` 仍走 GPIO。PIOC 数据移位超时会中止当前请求，后续请求用 GPIO，避免重发可能已部分执行的 FIFO 写入。
+- 测速时，默认版用 `make CH32X033` 构建、`tools\flash_CH32X033.bat` 更新。纯 GPIO 对照版用 `make CH32X033 AICE_USE_PIOC=0` 构建，产物在 `build/CH32X033-gpio`，用 `tools\flash_CH32X033.bat -Gpio` 更新。两版使用同一份 BP26 镜像和相同的校验设置。现有烧录计时来自 CH570，CH32X033 的 PIOC 提速待实测。
 
 ## CH570
 

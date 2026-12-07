@@ -5,12 +5,16 @@ param(
     [switch]$DryRun,
     [switch]$ImageOnly,
     [switch]$ValidateOnly,
-    [ValidateSet('CH570', 'CH32X033')][string]$TargetMcu = 'CH570'
+    [ValidateSet('CH570', 'CH32X033')][string]$TargetMcu = 'CH570',
+    [switch]$Gpio
 )
 
 $ErrorActionPreference = 'Stop'
 $userDirectory = Split-Path $PSScriptRoot -Parent
 $isX033 = $TargetMcu -eq 'CH32X033'
+if ($Gpio -and (!$isX033 -or $Mode -ne 'aice')) {
+    throw 'Use -Gpio only for the CH32X033 AICE GPIO comparison build.'
+}
 if ($Mode -and (($isX033 -and $Mode -notin @('aice', 'uart')) -or
         (!$isX033 -and $Mode -eq 'aice'))) {
     throw "Mode $Mode is not supported for $TargetMcu."
@@ -92,7 +96,8 @@ function Get-Ch32X033App([string]$Mode) {
     $tagOffset = 0x100
     $appTag = [Convert]::ToUInt32('F033BDA9', 16)
     if ($Mode -eq 'aice') {
-        $appPath = Join-Path $userDirectory 'usb_aice\build\CH32X033\usb_aice.bin'
+        $buildName = if ($Gpio) { 'CH32X033-gpio' } else { 'CH32X033' }
+        $appPath = Join-Path $userDirectory "usb_aice\build\$buildName\usb_aice.bin"
         $usbDescriptor = '12-01-00-02-00-00-00-40-FC-1C-00-00-30-03'
     } else {
         $appPath = Join-Path $userDirectory 'usb_uart_bridge\build\CH32X033\uart\usb_uart.bin'

@@ -4,7 +4,8 @@ param(
     [switch]$DryRun,
     [ValidateSet('CH570', 'CH32X033')][string]$TargetMcu = 'CH570',
     [ValidateRange(0, 3600)][int]$TimeoutSeconds = 120,
-    [switch]$BootMode
+    [switch]$BootMode,
+    [switch]$Gpio
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +56,7 @@ function Wait-AiceUsb([string]$IdPattern, [string[]]$Location, [int]$Seconds, [s
     throw 'The APP was written, but AICE did not enumerate on the original USB port.'
 }
 
-$app = & (Join-Path $PSScriptRoot 'flash_wch_isp.ps1') -TargetMcu $TargetMcu -Mode $Mode -ValidateOnly
+$app = & (Join-Path $PSScriptRoot 'flash_wch_isp.ps1') -TargetMcu $TargetMcu -Mode $Mode -ValidateOnly -Gpio:$Gpio
 if ($ValidateOnly) { exit 0 }
 
 $userDirectory = Split-Path $PSScriptRoot -Parent

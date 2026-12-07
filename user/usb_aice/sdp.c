@@ -1205,14 +1205,20 @@ static uint32_t __attribute__((section(".highcode"))) sdp_read_idcode_tight(
 enum {
     PIOC_CFG_OFFSET = 0x1c,
     PIOC_RESULT_OFFSET = 0x1d,
+    PIOC_DATA_OFFSET = 0x20,
     PIOC_GATE = 1u << 0,
     PIOC_RESET = 1u << 1,
+    PIOC_ROUTE_IO0 = 1u << 2,
     PIOC_ROUTE_IO1 = 1u << 3,
     PIOC_RESULT_READY = 1u << 6,
     PIOC_RAM_ADDRESS = 0x20004000u,
     PIOC_NOP = 0x0000,
     PIOC_CLOCK_LOW = 0x410b,  /* BC PORT_IO, 1 */
     PIOC_CLOCK_HIGH = 0x490b, /* BS PORT_IO, 1 */
+    PIOC_DATA_LOW = 0x400b,   /* BC PORT_IO, 0 */
+    PIOC_DRIVE_DATA = 0x2303, /* MOVA1F 3: both pins output. */
+    PIOC_RELEASE_DATA = 0x2302, /* MOVA1F 2: IO1 output, IO0 input. */
+    PIOC_SAMPLE_DATA = 0x001e, /* BCTC 2: IO0 input to carry. */
 };
 
 #define PIOC_NOP_2 PIOC_NOP, PIOC_NOP
@@ -1225,8 +1231,7 @@ enum {
 
 /* RISC8B program, one instruction per word. Each clock edge takes one cycle. */
 static const uint16_t pioc_idle_program[] = {
-    PIOC_NOP,                       /* Address 0 is reserved. */
-    PIOC_CLOCK_LOW, 0x2302,         /* MOVA1F 2: IO1 output, IO0 input. */
+    PIOC_CLOCK_LOW, PIOC_RELEASE_DATA,
     PIOC_NOP_6,
     PIOC_CLOCK_HIGH, PIOC_NOP_4, PIOC_CLOCK_LOW, PIOC_NOP_6,
     PIOC_CLOCK_HIGH, PIOC_NOP_16, PIOC_NOP_2, PIOC_CLOCK_LOW, PIOC_NOP_6,
@@ -1235,11 +1240,66 @@ static const uint16_t pioc_idle_program[] = {
     PIOC_CLOCK_HIGH, PIOC_NOP_64, PIOC_NOP_16, PIOC_NOP_6, PIOC_NOP,
     PIOC_CLOCK_LOW, PIOC_NOP_6,
     PIOC_CLOCK_HIGH, PIOC_NOP_64, PIOC_NOP_64, PIOC_NOP_64, PIOC_NOP_8, PIOC_NOP_2,
-    0x2801, 0x101d,               /* MOVL 1; MOVA CTRL_RD: notify the host. */
-    0x000c,                       /* SLEEP, keeping the clock high. */
 };
 
+/* The first 31 triplets repeat. GPIO emits the longer final triplet and all
+ * update/idle clocks so the existing bus-write and read pipeline stays intact. */
+#define PIOC_RCR(reg) (0x1f00 | (reg))
+#define PIOC_WRITE_BIT(reg) \
+    PIOC_RCR(reg), 0x00e0, 0x00b0, /* BG2F/BP2F: carry via DATA_EXCH to IO0. */ \
+    PIOC_DRIVE_DATA, PIOC_NOP_2, PIOC_CLOCK_HIGH, PIOC_NOP_2, PIOC_CLOCK_LOW, \
+    PIOC_DATA_LOW, PIOC_NOP_2, PIOC_CLOCK_HIGH, PIOC_NOP_2, PIOC_CLOCK_LOW, \
+    PIOC_RELEASE_DATA, PIOC_NOP_2, PIOC_CLOCK_HIGH, PIOC_NOP_4, PIOC_CLOCK_LOW
+#define PIOC_READ_BIT(reg) (0x7000 | PIOC_SAMPLE_ENTRY), PIOC_RCR(reg)
+#define PIOC_BITS_2(bit, reg) bit(reg), bit(reg)
+#define PIOC_BITS_4(bit, reg) PIOC_BITS_2(bit, reg), PIOC_BITS_2(bit, reg)
+#define PIOC_BITS_8(bit, reg) PIOC_BITS_4(bit, reg), PIOC_BITS_4(bit, reg)
+#define PIOC_BITS_31(bit) \
+    PIOC_BITS_8(bit, PIOC_DATA_OFFSET), PIOC_BITS_8(bit, PIOC_DATA_OFFSET + 1), \
+    PIOC_BITS_8(bit, PIOC_DATA_OFFSET + 2), PIOC_BITS_4(bit, PIOC_DATA_OFFSET + 3), \
+    PIOC_BITS_2(bit, PIOC_DATA_OFFSET + 3), bit(PIOC_DATA_OFFSET + 3)
+
+static const uint16_t pioc_write_program[] = {
+    PIOC_BITS_31(PIOC_WRITE_BIT),
+};
+
+static const uint16_t pioc_sample_program[] = {
+    PIOC_DRIVE_DATA, PIOC_NOP_4, PIOC_CLOCK_HIGH, PIOC_NOP_4, PIOC_CLOCK_LOW,
+    PIOC_NOP_4, PIOC_CLOCK_HIGH, PIOC_NOP_6, PIOC_CLOCK_LOW,
+    PIOC_RELEASE_DATA, PIOC_NOP_4, PIOC_CLOCK_HIGH, PIOC_NOP_16, PIOC_NOP_8,
+    PIOC_NOP_2, PIOC_SAMPLE_DATA, PIOC_CLOCK_LOW, 0x0030, /* RET */
+};
+
+/* Each program ends with a jump to this completion routine. */
+static const uint16_t pioc_done_program[] = {
+    0x2801, 0x101d, /* MOVL 1; MOVA CTRL_RD */
+    0x000c,         /* SLEEP */
+};
+
+enum {
+    PIOC_IDLE_ENTRY = 2,
+    PIOC_WRITE_ENTRY = PIOC_IDLE_ENTRY + sizeof(pioc_idle_program) / 2 + 1,
+    PIOC_SAMPLE_ENTRY = PIOC_WRITE_ENTRY + sizeof(pioc_write_program) / 2 + 1,
+    PIOC_READ_ENTRY = PIOC_SAMPLE_ENTRY + sizeof(pioc_sample_program) / 2,
+};
+
+static const uint16_t pioc_read_program[] = {
+    PIOC_DATA_LOW, PIOC_BITS_31(PIOC_READ_BIT),
+    0x4003, PIOC_RCR(PIOC_DATA_OFFSET + 3), /* Align seven samples in bits 24–30. */
+};
+
+enum { PIOC_DONE_ENTRY = PIOC_READ_ENTRY + sizeof(pioc_read_program) / 2 + 1 };
+_Static_assert(PIOC_DONE_ENTRY + sizeof(pioc_done_program) / 2 <= 2048,
+               "SDP PIOC programs must fit in the 4 KiB instruction RAM");
+
 static uint8_t pioc_ready;
+
+static void sdp_pioc_load(volatile uint16_t *program, const uint16_t *code, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        program[i] = code[i];
+    program[count] = 0x6000 | PIOC_DONE_ENTRY;
+}
 
 static void sdp_pioc_init(void)
 {
@@ -1248,39 +1308,72 @@ static void sdp_pioc_init(void)
     RCC->AHBPCENR |= RCC_AHBPeriph_IO2W;
     AFIO->PCFR1 &= ~AFIO_PCFR1_PIOC_REMAP;
     io[PIOC_CFG_OFFSET] = PIOC_RESET;
-    for (unsigned i = 0; i < sizeof(pioc_idle_program) / sizeof(pioc_idle_program[0]); ++i)
-        program[i] = pioc_idle_program[i];
+    program[0] = PIOC_NOP; /* Reserved reset word. Execution starts at word 1. */
+    sdp_pioc_load(program + PIOC_IDLE_ENTRY, pioc_idle_program, sizeof(pioc_idle_program) / 2);
+    sdp_pioc_load(program + PIOC_WRITE_ENTRY, pioc_write_program, sizeof(pioc_write_program) / 2);
+    for (unsigned i = 0; i < sizeof(pioc_sample_program) / 2; ++i)
+        program[PIOC_SAMPLE_ENTRY + i] = pioc_sample_program[i];
+    sdp_pioc_load(program + PIOC_READ_ENTRY, pioc_read_program, sizeof(pioc_read_program) / 2);
+    for (unsigned i = 0; i < sizeof(pioc_done_program) / 2; ++i)
+        program[PIOC_DONE_ENTRY + i] = pioc_done_program[i];
     __asm__ volatile("fence iorw, iorw" ::: "memory");
     pioc_ready = 1;
 }
 
-static unsigned sdp_pioc_idle_burst(void)
+enum SdpPiocStatus { SDP_PIOC_UNAVAILABLE, SDP_PIOC_DONE, SDP_PIOC_TIMEOUT };
+
+static enum SdpPiocStatus __attribute__((section(".highcode"))) sdp_pioc_run(
+    unsigned entry, uint32_t word, uint32_t *samples)
 {
     if (!pioc_ready)
-        return 0;
+        return SDP_PIOC_UNAVAILABLE;
     /* USB bus reset releases both SDP pins from its ISR. Serialize hand-off. */
+    const unsigned usb_irq_enabled = NVIC_GetStatusIRQ(USBFS_IRQn);
     NVIC_DisableIRQ(USBFS_IRQn);
     if (!(sdp_direction() & SDP_CLOCK_MASK)) {
-        NVIC_EnableIRQ(USBFS_IRQn);
-        return 0;
+        if (usb_irq_enabled)
+            NVIC_EnableIRQ(USBFS_IRQn);
+        return SDP_PIOC_UNAVAILABLE;
     }
     volatile uint8_t *io = (volatile uint8_t *)PIOC_BASE;
-    const uint32_t gpio = SDP_DIRECTION_REG;
+    volatile uint16_t *program = (volatile uint16_t *)PIOC_RAM_ADDRESS;
+    uint32_t gpio = SDP_DIRECTION_REG;
+    unsigned routes = PIOC_ROUTE_IO1;
+    unsigned pin_mask = 0xfu << SDP_CLOCK_CFG_SHIFT;
+    unsigned alternate = GPIO_CFGLR_OUT_50Mhz_AF_PP << SDP_CLOCK_CFG_SHIFT;
+    if (entry == PIOC_IDLE_ENTRY) {
+        sdp_clock_write(1);
+    } else {
+        sdp_clock_write(0);
+        sdp_data_write(0);
+        routes |= PIOC_ROUTE_IO0;
+        pin_mask |= 0xfu << SDP_DATA_CFG_SHIFT;
+        alternate |= GPIO_CFGLR_OUT_50Mhz_AF_PP << SDP_DATA_CFG_SHIFT;
+        gpio = (gpio & ~(0xfu << SDP_DATA_CFG_SHIFT)) |
+               (GPIO_CFGLR_IN_FLOAT << SDP_DATA_CFG_SHIFT);
+        // The four contiguous PIOC data registers support aligned word access.
+        *(volatile uint32_t *)(PIOC_BASE + PIOC_DATA_OFFSET) = word;
+    }
+    program[1] = 0x6000 | entry;
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
     (void)io[PIOC_RESULT_OFFSET];
-    sdp_clock_write(1);
-    SDP_DIRECTION_REG = (gpio & ~(0xfu << SDP_CLOCK_CFG_SHIFT)) |
-                         (GPIO_CFGLR_OUT_50Mhz_AF_PP << SDP_CLOCK_CFG_SHIFT);
-    io[PIOC_CFG_OFFSET] = PIOC_ROUTE_IO1 | PIOC_GATE;
+    SDP_DIRECTION_REG = (gpio & ~pin_mask) | alternate;
+    io[PIOC_CFG_OFFSET] = routes | PIOC_GATE;
     const uint32_t start = funSysTick32();
     while (!(io[PIOC_CFG_OFFSET] & PIOC_RESULT_READY) &&
            (uint32_t)(funSysTick32() - start) < Ticks_from_Us(100)) {}
     const unsigned completed = (io[PIOC_CFG_OFFSET] & PIOC_RESULT_READY) != 0;
     (void)io[PIOC_RESULT_OFFSET];
+    if (completed && samples)
+        *samples = *(volatile uint32_t *)(PIOC_BASE + PIOC_DATA_OFFSET);
     SDP_DIRECTION_REG = gpio;
     io[PIOC_CFG_OFFSET] = PIOC_RESET;
     pioc_ready = completed;
-    NVIC_EnableIRQ(USBFS_IRQn);
-    return completed;
+    if (!completed && entry != PIOC_IDLE_ENTRY)
+        sdp_reset();
+    if (usb_irq_enabled)
+        NVIC_EnableIRQ(USBFS_IRQn);
+    return completed ? SDP_PIOC_DONE : SDP_PIOC_TIMEOUT;
 }
 #endif
 
@@ -1288,7 +1381,7 @@ static unsigned sdp_pioc_idle_burst(void)
 void __attribute__((section(".highcode"))) sdp_idle_clock_burst(void)
 {
 #if AICE_USE_PIOC
-    if (sdp_pioc_idle_burst())
+    if (sdp_pioc_run(PIOC_IDLE_ENTRY, 0, NULL) == SDP_PIOC_DONE)
         return;
 #endif
     __asm__ volatile(
@@ -1744,8 +1837,8 @@ unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count)
     return completed;
 }
 
-static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
-    uint32_t port, uint32_t driven, uint32_t value, unsigned start_write, unsigned wait_clocks)
+static inline __attribute__((always_inline)) void sdp_fastout_gpio_bits(
+    uint32_t port, uint32_t driven, uint32_t value)
 {
     const uint32_t clock = SDP_CLOCK_MASK;
     const uint32_t data = SDP_DATA_MASK;
@@ -1781,8 +1874,21 @@ static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
           [driven] "r"(sdp_direction_value(driven)), [released] "r"(sdp_direction_value(released))
         : "memory");
 
+}
+
+static unsigned __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
+    uint32_t port, uint32_t driven, uint32_t value, unsigned start_write, unsigned wait_clocks)
+{
+#if AICE_USE_PIOC
+    const enum SdpPiocStatus status = sdp_pioc_run(PIOC_WRITE_ENTRY, value, NULL);
+    if (status == SDP_PIOC_TIMEOUT)
+        return 0;
+    if (status == SDP_PIOC_UNAVAILABLE)
+#endif
+        sdp_fastout_gpio_bits(port, driven, value);
+
     // Keep the longer boundary clock at the end of the 32-bit field.
-    sdp_rotated_pulse(port, driven, value & 1U, 4, 0);
+    sdp_rotated_pulse(port, driven, value >> 31, 4, 0);
     sdp_rotated_pulse(port, driven, 0, 8, 0);
     sdp_rotated_pulse(port, driven, 2, 72, 0);
     sdp_rotated_pulse(port, driven, start_write, 8, 0);
@@ -1801,6 +1907,7 @@ static void __attribute__((noinline, section(".highcode"))) sdp_fastout_shift(
         sdp_rotated_pulse(port, driven, 0, 72, 0);
         sdp_rotated_pulse(port, driven, 0, 24, 0);
     }
+    return 1;
 }
 
 static void sdp_enter_bus_data_scan(uint32_t port, uint32_t driven)
@@ -1814,16 +1921,27 @@ static void sdp_enter_bus_data_scan(uint32_t port, uint32_t driven)
         sdp_rotated_pulse(port, driven, setup[i] & 3U, setup[i] & ~3U, 0);
 }
 
-static uint32_t __attribute__((noinline, section(".highcode"))) sdp_fastin_shift(
-    uint32_t port, uint32_t driven, unsigned more)
+static unsigned __attribute__((noinline, section(".highcode"))) sdp_fastin_shift(
+    uint32_t port, uint32_t driven, unsigned more, uint32_t *result)
 {
     uint32_t value = 0;
-    for (unsigned bit = 0; bit < 32; ++bit) {
+#if AICE_USE_PIOC
+    const enum SdpPiocStatus status = sdp_pioc_run(PIOC_READ_ENTRY, 0, &value);
+    if (status == SDP_PIOC_TIMEOUT)
+        return 0;
+    value <<= 1; // Match the alignment of the GPIO loop after 31 samples.
+    if (status == SDP_PIOC_UNAVAILABLE)
+#endif
+    for (unsigned bit = 0; bit < 31; ++bit) {
         sdp_rotated_pulse(port, driven, 0, 4, 0);
         sdp_rotated_pulse(port, driven, 0, 8, 0);
-        const uint32_t tdo = sdp_rotated_pulse(port, driven, 2, bit == 31 ? 72 : 28, 1);
+        const uint32_t tdo = sdp_rotated_pulse(port, driven, 2, 28, 1);
         value = (value >> 1) | (tdo << 31);
     }
+    sdp_rotated_pulse(port, driven, 0, 4, 0);
+    sdp_rotated_pulse(port, driven, 0, 8, 0);
+    const uint32_t last_bit = sdp_rotated_pulse(port, driven, 2, 72, 1);
+    *result = (value >> 1) | (last_bit << 31);
     sdp_rotated_pulse(port, driven, more, 8, 0);
     sdp_rotated_pulse(port, driven, 1, 8, 0);
     sdp_rotated_pulse(port, driven, 2, 76, 0);
@@ -1838,7 +1956,7 @@ static uint32_t __attribute__((noinline, section(".highcode"))) sdp_fastin_shift
     } else {
         sdp_rotated_pulse(port, driven, 0, 40, 0);
     }
-    return value;
+    return 1;
 }
 
 unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count)
@@ -1852,9 +1970,12 @@ unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count)
     const uint32_t driven = sdp_direction() | (SDP_DATA_MASK);
     sdp_enter_bus_data_scan(port, driven);
     // The initial scan returns stale data while the first read is issued.
-    sdp_fastin_shift(port, driven, 1);
+    if (!sdp_fastin_shift(port, driven, 1, &result))
+        return 0;
     for (unsigned i = 0; i < count; ++i, data += 4) {
-        const uint32_t value = sdp_fastin_shift(port, driven, i + 1 < count);
+        uint32_t value;
+        if (!sdp_fastin_shift(port, driven, i + 1 < count, &value))
+            return 0;
         for (unsigned byte = 0; byte < 4; ++byte)
             data[byte] = (uint8_t)(value >> (24 - 8 * byte));
     }
@@ -1879,14 +2000,16 @@ unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
     for (unsigned i = 0; i < count; ++i, data += 4) {
         const uint32_t value = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
                                ((uint32_t)data[2] << 8) | data[3];
-        sdp_fastout_shift(port, driven, value, 1, write_wait);
+        if (!sdp_fastout_shift(port, driven, value, 1, write_wait))
+            return 0;
         // Fixed-address transfers use a second data scan after the first word.
-        if (i && (sbar & 2U))
-            sdp_fastout_shift(port, driven, value, 1, 1);
+        if (i && (sbar & 2U) && !sdp_fastout_shift(port, driven, value, 1, 1))
+            return 0;
     }
     // Finish the pending write and leave the target's data scan.
-    sdp_fastout_shift(port, driven, 0, 0, write_wait);
-    sdp_fastout_shift(port, driven, 0, 0, 0);
+    if (!sdp_fastout_shift(port, driven, 0, 0, write_wait) ||
+        !sdp_fastout_shift(port, driven, 0, 0, 0))
+        return 0;
     sdp_drive_pins(0);
     last_target_poll = SysTick->CNTL;
     return 1;
