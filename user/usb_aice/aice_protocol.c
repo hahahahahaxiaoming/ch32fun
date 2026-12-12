@@ -216,14 +216,15 @@ static unsigned fast_memory_address_valid(unsigned count, unsigned write)
 static uint8_t probe_fast_memory_read(void)
 {
     unsigned length = 0;
+    const unsigned fixed_address = bus_address & 2U;
     if (fast_read_words_left == fast_read_word_count) {
         if (!fast_memory_address_valid(fast_read_word_count, 0) || !ensure_target() ||
-            !sdp_read_mem_batch(bus_address, memory_requests, fast_read_word_count)) {
+            (!fixed_address && !sdp_read_mem_batch(bus_address, memory_requests, fast_read_word_count))) {
             fast_read_words_left = 0;
             write_be32(target_probe_reply, 0xff000000U);
             return 4;
         }
-        if (!(bus_address & 2U))
+        if (!fixed_address)
             bus_address += fast_read_word_count * 4U;
         write_be32(target_probe_reply, 0x27000000U | ((fast_read_word_count - 1U) << 8));
         length = 4;
@@ -232,8 +233,16 @@ static uint8_t probe_fast_memory_read(void)
     unsigned words = (sizeof(target_probe_reply) - length) / 4;
     if (words > fast_read_words_left)
         words = fast_read_words_left;
-    const unsigned offset = (fast_read_word_count - fast_read_words_left) * 4;
-    memcpy(target_probe_reply + length, memory_requests + offset, 4 * words);
+    if (fixed_address) {
+        // A FIFO read must return one word for each explicit bus access.
+        for (unsigned i = 0; i < words; ++i) {
+            const uint32_t value = sdp_read_mem_word(bus_address >> 2);
+            write_be32(target_probe_reply + length + 4 * i, value);
+        }
+    } else {
+        const unsigned offset = (fast_read_word_count - fast_read_words_left) * 4;
+        memcpy(target_probe_reply + length, memory_requests + offset, 4 * words);
+    }
     fast_read_words_left -= words;
     return (uint8_t)(length + 4 * words);
 }
