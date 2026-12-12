@@ -18,6 +18,7 @@ void sdp_reset(void);
 uint32_t sdp_scan(unsigned restart);
 unsigned sdp_connected(void);
 unsigned sdp_poll_due(uint32_t now);
+unsigned sdp_check_connection(void);
 void sdp_idle_clock_burst(void);
 unsigned sdp_led_due(uint32_t now);
 void sdp_update_led(uint32_t now);

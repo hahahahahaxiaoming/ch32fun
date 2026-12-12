@@ -658,13 +658,22 @@ unsigned aice_work_due(uint32_t now, unsigned configured)
         (memory_receive_open && now - memory_receive_tick >= MEMORY_PACK_IDLE_TICKS);
 }
 
-void aice_service_timers(uint32_t now)
+void aice_service_timers(uint32_t now, unsigned poll_target)
 {
     // A host may end a word pack with a full USB packet and no zero-length packet.
     if (memory_receive_open && now - memory_receive_tick >= MEMORY_PACK_IDLE_TICKS)
         finish_memory_pack();
     if (sdp_led_due(now))
         sdp_update_led(now);
+    if (poll_target && sdp_poll_due(now)) {
+        if (sdp_connected()) {
+            // Read the EDM configuration without resetting an active debug link.
+            if (!sdp_check_connection())
+                bus_address_valid = 0;
+        } else {
+            scan_target(0);
+        }
+    }
 }
 
 void aice_idle_clock(void)
@@ -672,7 +681,7 @@ void aice_idle_clock(void)
     sdp_idle_clock_burst();
 }
 
-uint8_t *aice_reply(uint32_t now, unsigned *length)
+uint8_t *aice_reply(unsigned *length)
 {
     if (control_pending && !target_probe_length && target_probe_pending != PROBE_FAST_READ &&
         !(target_probe_pending == PROBE_MEMORY_WORDS && memory_reply_offset)) {
@@ -709,8 +718,6 @@ uint8_t *aice_reply(uint32_t now, unsigned *length)
         *length = target_probe_length;
         return target_probe_reply;
     }
-    if (target_probe_pending == PROBE_IDLE && sdp_poll_due(now) && sdp_poll_due(SysTick->CNTL))
-        scan_target(0);
     *length = 0;
     return NULL;
 }

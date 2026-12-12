@@ -81,7 +81,7 @@ void usb_aice_poll(void)
     }
 
     NVIC_DisableIRQ(USB_IRQn);
-    aice_service_timers(SysTick->CNTL);
+    aice_service_timers(SysTick->CNTL, USBFSCTX.USBFS_DevConfig && boot_state == BOOT_IDLE);
     if (boot_state == BOOT_ACKED) {
 #if defined(CH32X033)
         __disable_irq();
@@ -106,7 +106,7 @@ void usb_aice_poll(void)
             boot_state = BOOT_REPLY_SENT;
         } else if (boot_state == BOOT_IDLE && !USBFSCTX.endpoints[AICE_EP_IN].busy) {
             unsigned length;
-            uint8_t *reply = aice_reply(now, &length);
+            uint8_t *reply = aice_reply(&length);
             if (length && USBFS_SendEndpointNEW(AICE_EP_IN, reply, length, 0) == 0)
                 aice_reply_sent(reply);
         }

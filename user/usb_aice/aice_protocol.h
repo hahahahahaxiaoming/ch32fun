@@ -12,12 +12,12 @@ unsigned aice_receiving(void);
 const uint8_t *aice_first_unhandled(void);
 
 unsigned aice_work_due(uint32_t now, unsigned configured);
-void aice_service_timers(uint32_t now);
+void aice_service_timers(uint32_t now, unsigned poll_target);
 void aice_idle_clock(void);
 
 // The transport calls these with its interrupt masked. It must not reuse an
 // IN buffer until the USB controller has finished sending it.
-uint8_t *aice_reply(uint32_t now, unsigned *length);
+uint8_t *aice_reply(unsigned *length);
 void aice_reply_sent(const uint8_t *reply);
 
 #endif

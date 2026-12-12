@@ -1550,6 +1550,20 @@ unsigned sdp_poll_due(uint32_t now)
     return now - last_target_poll >= target_poll_interval;
 }
 
+unsigned sdp_check_connection(void)
+{
+    uint32_t config;
+    const unsigned connected = sdp_edm_transfer(SDP_READ_EDMSR, EDM_CFG, 0, &config) &&
+        config != 0 && config != UINT32_MAX;
+    last_target_poll = SysTick->CNTL;
+    if (!connected) {
+        target_poll_interval = SDP_DISCONNECTED_POLL_TICKS;
+        transfer_led_state = TRANSFER_LED_IDLE;
+        funDigitalWrite(BOOT_LED_PIN, 1);
+    }
+    return connected;
+}
+
 unsigned sdp_led_due(uint32_t now)
 {
     return transfer_led_state != TRANSFER_LED_IDLE &&
@@ -1733,7 +1747,6 @@ uint32_t sdp_read_mem_word(uint32_t word_address)
     sdp_shift_memory_field(word_address, 0x2d29495bU, 30, 28, 32, 0);
     sdp_shift_memory_control(sdp_word_read_exit, sizeof(sdp_word_read_exit));
     sdp_drive_pins(0);
-    last_target_poll = SysTick->CNTL;
     return value;
 }
 
@@ -1788,7 +1801,6 @@ unsigned sdp_transfer_mem_narrow(uint32_t address, unsigned width, unsigned writ
     pulses[10 + idle_clocks] = 0x18;
     sdp_shift_memory_control(pulses, 11 + idle_clocks);
     sdp_drive_pins(0);
-    last_target_poll = SysTick->CNTL;
 
     // The returned direction occupies the last clock in the address field.
     // The other clocks carry the request address shifted right by one bit.
@@ -1829,7 +1841,6 @@ unsigned sdp_write_mem_words(const uint8_t *requests, unsigned count)
         const uint32_t value = sdp_load_be32(requests + 8);
         const uint32_t echo = sdp_shift_short_word_write(address, value);
         sdp_drive_pins(0);
-        last_target_poll = SysTick->CNTL;
         // The first echo bit can still carry the previous TDO phase.
         if ((echo ^ (0x40000000U | address)) & ~1U)
             break;
@@ -1980,7 +1991,6 @@ unsigned sdp_read_mem_batch(uint32_t sbar, uint8_t *data, unsigned count)
             data[byte] = (uint8_t)(value >> (24 - 8 * byte));
     }
     sdp_drive_pins(0);
-    last_target_poll = SysTick->CNTL;
     return 1;
 }
 
@@ -2011,7 +2021,6 @@ unsigned sdp_write_mem_batch(uint32_t sbar, const uint8_t *data, unsigned count)
         !sdp_fastout_shift(port, driven, 0, 0, 0))
         return 0;
     sdp_drive_pins(0);
-    last_target_poll = SysTick->CNTL;
     return 1;
 }
 
@@ -2087,7 +2096,6 @@ unsigned sdp_edm_transfer(enum SdpEdmOperation operation, unsigned address,
         else
             valid = 1;
     }
-    last_target_poll = SysTick->CNTL;
     *result = results[1];
     return valid;
 }
@@ -2371,7 +2379,6 @@ uint8_t sdp_run_diagnostic(unsigned mode, uint32_t ids[2])
     }
     sdp_release_pins();
 
-    last_target_poll = SysTick->CNTL;
     sdp_drive_pins(0);
     ids[0] = first;
     ids[1] = second;
