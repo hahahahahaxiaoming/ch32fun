@@ -25,6 +25,13 @@ void aice_usb_reset(void)
 
 int HandleSetupCustom(struct _USBState *ctx, int code)
 {
+#if AICE_PROFILE
+    if (code == 0x5c && ctx->USBFS_SetupReqType == 0xc0 && ctx->USBFS_IndexValue == 0) {
+        const unsigned length = aice_profile_read(capture);
+        ctx->pCtrlPayloadPtr = capture;
+        return ctx->USBFS_SetupReqLen < length ? ctx->USBFS_SetupReqLen : length;
+    }
+#endif
     if ((code != 0x5a && code != 0x5b) || ctx->USBFS_SetupReqType != 0xc0 || ctx->USBFS_IndexValue != 0)
         return 0;
 

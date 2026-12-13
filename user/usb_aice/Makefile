@@ -9,6 +9,7 @@ PREFIX ?= riscv-none-embed
 endif
 endif
 AICE_DIAGNOSTICS ?= 0
+AICE_PROFILE ?= 0
 OUTPUT_DIR := build/$(TARGET_MCU)
 ifeq ($(TARGET_MCU),CH32X033)
 AICE_USE_PIOC ?= 1
@@ -21,13 +22,16 @@ endif
 ifeq ($(AICE_DIAGNOSTICS),1)
 OUTPUT_DIR := $(OUTPUT_DIR)-diagnostics
 endif
+ifeq ($(AICE_PROFILE),1)
+OUTPUT_DIR := $(OUTPUT_DIR)-profile
+endif
 TARGET := $(OUTPUT_DIR)/usb_aice
 ENABLE_FPU := 0
 LINKER_SCRIPT := app.ld
 override GENERATED_LD_FILE := $(OUTPUT_DIR)/generated_$(TARGET_MCU).ld
 override FILES_TO_COMPILE := ../../ch32fun/ch32fun.c ../../extralibs/fsusb.c \
                             main.c usb_aice.c aice_protocol.c sdp.c
-EXTRA_CFLAGS += -D$(TARGET_MCU) -DAICE_ENABLE_DIAGNOSTICS=$(AICE_DIAGNOSTICS)
+EXTRA_CFLAGS += -D$(TARGET_MCU) -DAICE_ENABLE_DIAGNOSTICS=$(AICE_DIAGNOSTICS) -DAICE_PROFILE=$(AICE_PROFILE)
 EXTRA_ELF_DEPENDENCIES := usb_config.h funconfig.h usb_aice.h aice_protocol.h sdp.h \
                          sdp_dim_profiles.h sdp_gpio.h ../usb_bootloader/boot_config.h Makefile
 ifeq ($(TARGET_MCU),CH32X033)

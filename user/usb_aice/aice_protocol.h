@@ -10,6 +10,9 @@ void aice_reset(void);
 void aice_receive(const uint8_t *data, unsigned length);
 unsigned aice_receiving(void);
 const uint8_t *aice_first_unhandled(void);
+#if AICE_PROFILE
+unsigned aice_profile_read(uint8_t *data);
+#endif
 
 unsigned aice_work_due(uint32_t now, unsigned configured);
 void aice_service_timers(uint32_t now, unsigned poll_target);

@@ -60,6 +60,16 @@ static uint8_t bus_address_valid;
 #define LEGACY_DELAY_MS 50U
 #define MEMORY_PACK_IDLE_TICKS (4U * (FUNCONF_SYSTEM_CORE_CLOCK / 1000U))
 
+#if AICE_PROFILE
+static uint32_t profile[8];
+
+unsigned aice_profile_read(uint8_t *data)
+{
+    memcpy(data, profile, sizeof(profile));
+    return sizeof(profile);
+}
+#endif
+
 static uint32_t read_be32(const uint8_t *data)
 {
     return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
@@ -235,10 +245,17 @@ static uint8_t probe_fast_memory_read(void)
         words = fast_read_words_left;
     if (fixed_address) {
         // A FIFO read must return one word for each explicit bus access.
+#if AICE_PROFILE
+        const uint32_t start = SysTick->CNTL;
+#endif
         for (unsigned i = 0; i < words; ++i) {
             const uint32_t value = sdp_read_mem_word(bus_address >> 2);
             write_be32(target_probe_reply + length + 4 * i, value);
         }
+#if AICE_PROFILE
+        profile[0] += words;
+        profile[1] += SysTick->CNTL - start;
+#endif
     } else {
         const unsigned offset = (fast_read_word_count - fast_read_words_left) * 4;
         memcpy(target_probe_reply + length, memory_requests + offset, 4 * words);
@@ -353,6 +370,9 @@ static uint8_t probe_execute_dim(void)
 
 void aice_reset(void)
 {
+#if AICE_PROFILE
+    memset(profile, 0, sizeof(profile));
+#endif
     first_unhandled[0] = 0;
     control_pending = CTRL_IDLE;
     legacy_reset_script = 0;
@@ -708,7 +728,17 @@ uint8_t *aice_reply(unsigned *length)
     }
 
     if (!target_probe_length && target_probe_pending != PROBE_IDLE) {
+#if AICE_PROFILE
+        const enum ProbeRequest request = target_probe_pending;
+        const unsigned slot = request == PROBE_FAST_WRITE ? 2 :
+            request == PROBE_FAST_READ ? 4 : 6;
+        const uint32_t start = SysTick->CNTL;
+#endif
         target_probe_length = execute_target_probe();
+#if AICE_PROFILE
+        ++profile[slot];
+        profile[slot + 1] += SysTick->CNTL - start;
+#endif
         const unsigned more = (target_probe_pending == PROBE_FAST_READ && fast_read_words_left) ||
             (target_probe_pending == PROBE_MEMORY_WORDS && memory_reply_offset < memory_reply_size);
         if (!more)
