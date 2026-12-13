@@ -19,6 +19,13 @@ public static class BridgeWchIsp {
     [DllImport("WCH55xISPDLL.dll", CallingConvention = CallingConvention.StdCall)]
     public static extern int WCH55x_CloseDevice(int index);
 
+    [DllImport("CH375DLL.DLL", CallingConvention = CallingConvention.StdCall)]
+    private static extern IntPtr CH375GetDeviceName(uint index);
+
+    public static string UsbInterfacePath(uint index) {
+        return Marshal.PtrToStringAnsi(CH375GetDeviceName(index));
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void LogCallback(int level, IntPtr message);
     private static readonly LogCallback Log = (level, message) => {

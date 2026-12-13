@@ -15,17 +15,18 @@
 - 四个脚本均支持 `-DryRun`。两个首次下载脚本也支持 `-ImageOnly`，只在对应 APP 的构建目录生成合并镜像。
 - `WCHISPTool_CH32Vxxx` 只需保留 `WCH55xISPDLL.dll` 和它直接依赖的 `CH343PT.DLL`。系统还需装有 WCH USB ISP 驱动提供的 32 位 `CH375DLL.DLL`。
 - PowerShell 首次下载使用 `flash_wch_isp.ps1 -TargetMcu CH32X033 -Mode aice`，升级使用 `flash_minichlink.ps1 -TargetMcu CH32X033 -Mode aice`。串口桥将 `-Mode aice` 换成 `-Mode uart`。省略 `-TargetMcu` 时使用 CH570。
+- 两块 CH32X033 同时进入原厂 USB ISP 时，[串口桥脚本](../usb_uart_bridge/tools/flash_factory_CH32X033_uart_hub1.bat) 选 Hub 1 号口，[AICE 脚本](../usb_aice/tools/flash_factory_CH32X033_hub2.bat) 选 Hub 2 号口。可用 `-DetectOnly` 核对脚本输出的 USB 位置路径。若多台 Hub 都接有 ISP 设备，将 `CH32X033_ISP_HUB_LOCATION` 设为目标 Hub 的位置路径，即设备路径去掉最后一段 `#USB(n)`。
 
 ## CH570
 
-本目录供 `usb_daplink` 和 `usb_uart_bridge` 共用，支持 CH570 的 DAPLink、UART 和 RS485 三种固件。
+CH570 的 AICE、DAPLink、UART 和 RS485 共用 `flash_minichlink.ps1`。AICE 使用 `-Mode aice` 自动进入 HID Boot，手动恢复加 `-BootMode`。DAPLink 使用 `-Mode daplink -AutoBoot` 自动升级，手动进入 HID Boot 后使用 `-Mode daplink`。
 
 ## 文件说明
 
 | 文件 | 用途 |
 | --- | --- |
 | [flash_wch_isp.ps1](flash_wch_isp.ps1) | 根据 `-TargetMcu` 选择原厂 USB ISP 参数和 DLL。CH570 默认擦除整个 CodeFlash，并将 Bootloader 和 APP 分别写入 `0x0000`、`0x1000`，烧录后启动固件。 |
-| [flash_minichlink.ps1](flash_minichlink.ps1) | 调用仓库根目录下的 `minichlink\minichlink.exe`，通过本仓库的 HID Bootloader 将 APP 写入 `0x1000`。升级保留已有 Bootloader，固件校验由 `flash_wch_isp.ps1` 提供。 |
+| [flash_minichlink.ps1](flash_minichlink.ps1) | 通过 HID Bootloader 将 APP 写入 Flash 偏移 `0x1000`。传给 `minichlink.exe` 的物理地址为 CH32X033 `0x08001000`、CH570 `0x1000`。升级保留已有 Bootloader，固件校验由 `flash_wch_isp.ps1` 提供。 |
 | [WCH55xISPDLL.dll](WCHISPTool_CH57x-59x/WCH55xISPDLL.dll) | WCH 原厂 ISP 的 32 位 DLL，负责识别和烧录 USB ISP 设备。原厂脚本在需要时会自动切换到 32 位 Windows PowerShell。 |
 | [CONFIG_CH57X59X.WCH](WCHISPTool_CH57x-59x/CONFIG_CH57X59X.WCH) | WCHISPTool 随附的芯片系列配置文件。 |
 | [chiplist_CH57x_CH59x.wcfg](WCHISPTool_CH57x-59x/ChipType/chiplist_CH57x_CH59x.wcfg) | WCHISPTool 随附的芯片型号列表。当前 PowerShell 下载脚本使用内置的 CH570 参数。 |

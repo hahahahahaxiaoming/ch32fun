@@ -6,17 +6,25 @@ param(
     [switch]$ImageOnly,
     [switch]$ValidateOnly,
     [ValidateSet('CH570', 'CH32X033')][string]$TargetMcu = 'CH570',
-    [switch]$Gpio
+    [switch]$Gpio,
+    [ValidateRange(1, 255)][int]$HubPort,
+    [ValidatePattern('^VID_[0-9A-F]{4}&PID_[0-9A-F]{4}$')][string]$HubHardwareId
 )
 
 $ErrorActionPreference = 'Stop'
 $userDirectory = Split-Path $PSScriptRoot -Parent
 $isX033 = $TargetMcu -eq 'CH32X033'
+if ($HubPort -and $ValidateOnly) {
+    throw 'Use -HubPort for factory USB ISP device selection.'
+}
+if ($HubHardwareId -and !$HubPort) {
+    throw 'Use -HubHardwareId with -HubPort.'
+}
 if ($Gpio -and (!$isX033 -or $Mode -ne 'aice')) {
     throw 'Use -Gpio only for the CH32X033 AICE GPIO comparison build.'
 }
 if ($Mode -and (($isX033 -and $Mode -notin @('aice', 'uart')) -or
-        (!$isX033 -and $Mode -eq 'aice'))) {
+        (!$isX033 -and $Mode -eq 'aice' -and !$ValidateOnly))) {
     throw "Mode $Mode is not supported for $TargetMcu."
 }
 $bootloaderPath = Join-Path $userDirectory "usb_bootloader\build\$TargetMcu\usb_bootloader.bin"
@@ -38,6 +46,9 @@ function Get-Ch570App([string]$Mode) {
     if ($Mode -eq 'daplink') {
         $appPath = Join-Path $userDirectory 'usb_daplink\build\CH570\usb_daplink.bin'
         $factoryName = 'usb_daplink_factory.bin'
+    } elseif ($Mode -eq 'aice') {
+        $appPath = Join-Path $userDirectory 'usb_aice\build\CH570\usb_aice.bin'
+        $factoryName = 'usb_aice_CH570_factory.bin'
     } else {
         $appPath = Join-Path $userDirectory "usb_uart_bridge\build\CH570\$Mode\usb_$Mode.bin"
         $factoryName = "usb_${Mode}_CH570_factory.bin"
@@ -51,7 +62,7 @@ function Get-Ch570App([string]$Mode) {
         throw "Invalid CH570 APP image at 0x1000: $appPath"
     }
     $entry = [BitConverter]::ToUInt32($app, 0)
-    if (($entry -band 0x7f) -ne 0x6f -and ($entry -band 0xe003) -ne 0xa001) {
+    if ($Mode -ne 'aice' -and ($entry -band 0x7f) -ne 0x6f -and ($entry -band 0xe003) -ne 0xa001) {
         throw "Invalid APP entry instruction: $appPath"
     }
     $appHex = [BitConverter]::ToString($app)
@@ -70,6 +81,10 @@ function Get-Ch570App([string]$Mode) {
         }
         foreach ($pattern in $patterns) {
             if (!$appHex.Contains($pattern)) { throw "Invalid DAPLink USB descriptors: $appPath" }
+        }
+    } elseif ($Mode -eq 'aice') {
+        if (!$appHex.Contains('12-01-00-02-00-00-00-40-FC-1C-00-00')) {
+            throw "APP USB identity does not match AICE: $appPath"
         }
     } else {
         $expectedPid = if ($Mode -eq 'uart') { '01-00' } else { '02-00' }
@@ -191,7 +206,13 @@ if ($isX033) {
 $dll = Join-Path $ispDirectory 'WCH55xISPDLL.dll'
 if (!$ImageOnly) {
     $dependencies = @($dll)
-    if ($isX033) { $dependencies += Join-Path $ispDirectory 'CH343PT.DLL' }
+    if ($isX033) {
+        $ch343 = Join-Path $ispDirectory 'CH343PT.DLL'
+        $systemDirectory = if ([Environment]::Is64BitOperatingSystem) { 'SysWOW64' } else { 'System32' }
+        if (!(Test-Path -LiteralPath (Join-Path $env:WINDIR "$systemDirectory\CH343PT.DLL") -PathType Leaf)) {
+            $dependencies += $ch343
+        }
+    }
     foreach ($dependency in $dependencies) {
         if (!(Test-Path -LiteralPath $dependency -PathType Leaf)) { throw "Missing $dependency" }
     }
@@ -205,6 +226,8 @@ if (!$DryRun -and !$ImageOnly -and [Environment]::Is64BitProcess) {
     $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
                    '-TimeoutSeconds', $TimeoutSeconds, '-TargetMcu', $TargetMcu)
     if ($Mode) { $childArgs += @('-Mode', $Mode) }
+    if ($HubPort) { $childArgs += @('-HubPort', $HubPort) }
+    if ($HubHardwareId) { $childArgs += @('-HubHardwareId', $HubHardwareId) }
     if ($DetectOnly) { $childArgs += '-DetectOnly' }
     & $x86PowerShell @childArgs
     exit $LASTEXITCODE
@@ -237,10 +260,15 @@ if ($DryRun) {
         Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
         Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
     }
+    if ($HubPort) { Write-Host "Factory USB ISP target: Hub port $HubPort." }
+    if ($HubHardwareId) { Write-Host "Hub hardware ID: $HubHardwareId." }
     exit 0
 }
 
 Add-Type -Path (Join-Path $PSScriptRoot 'wch_isp_native.cs')
+if ($HubPort) {
+    Add-Type -Path (Join-Path $userDirectory 'usb_aice\tools\aice_usb_windows.cs')
+}
 
 $library = if ($isX033) {
     # Resolve CH343PT.DLL in the selected vendor directory.
@@ -283,26 +311,99 @@ if ($isX033) {
 
 $capacity = 32
 $recordSize = 71
+
+function Get-IspUsbPaths {
+    for ($driverIndex = 0; $driverIndex -lt $capacity; $driverIndex++) {
+        $path = [BridgeWchIsp]::UsbInterfacePath($driverIndex)
+        if (!$path) { break }
+        $path
+    }
+}
+
+function Find-IspHubTarget([string[]]$Paths) {
+    $hubFilterName = "${TargetMcu}_ISP_HUB_LOCATION"
+    $hubFilter = [Environment]::GetEnvironmentVariable($hubFilterName)
+    $targets = @(for ($driverIndex = 0; $driverIndex -lt $Paths.Count; $driverIndex++) {
+        if ($Paths[$driverIndex] -notmatch '^\\\\\?\\(USB#VID_[0-9A-F]{4}&PID_(?:55E[01]|E03[56])#[^#]+)#\{') {
+            continue
+        }
+        $instanceId = $Matches[1].Replace('#', '\')
+        if ($HubHardwareId -and [DaplinkUpgradeUsb]::ParentDeviceId($instanceId) -notlike "USB\$HubHardwareId\*") { continue }
+        $locations = @([DaplinkUpgradeUsb]::LocationPaths($instanceId) -match '#USBROOT\(\d+\)(?:#USB\(\d+\)){2,}$')
+        foreach ($location in $locations) {
+            $hub = $location -replace '#USB\(\d+\)$', ''
+            if ($hubFilter -and $hub -ne $hubFilter) { continue }
+            [pscustomobject]@{ DriverIndex = $driverIndex; Hub = $hub; Location = $location }
+        }
+    })
+    $hubs = @($targets.Hub | Select-Object -Unique)
+    if ($hubs.Count -gt 1) {
+        throw "Multiple USB ISP hubs found. Set $hubFilterName to one of: $($hubs -join ', ')"
+    }
+    $matchesAtPort = @($targets | Where-Object { $_.Location.EndsWith("#USB($HubPort)") })
+    if ($matchesAtPort.Count -gt 1) { throw "Multiple USB ISP devices matched Hub port $HubPort." }
+    $matchesAtPort
+}
+
 if ([BridgeWchIsp]::WCH55x_SetIspOption($options) -eq 0) {
     throw "WCH USB ISP option initialization failed for $TargetMcu."
 }
 $devices = New-Object byte[] ($capacity * $recordSize)
 $timer = [Diagnostics.Stopwatch]::StartNew()
-Write-Host "Waiting for $TargetMcu via USB ISP (up to ${TimeoutSeconds}s). Connect only the target board in factory ISP mode."
+$count = 0
+$deviceIndex = 0
+if ($HubPort) {
+    Write-Host "Waiting for $TargetMcu via USB ISP on Hub port $HubPort (up to ${TimeoutSeconds}s)."
+} else {
+    Write-Host "Waiting for $TargetMcu via USB ISP (up to ${TimeoutSeconds}s). Connect only the target board in factory ISP mode."
+}
 do {
     $line = [byte]0
     $type = [byte]0
     $extra = [uint32]0
-    $count = [BridgeWchIsp]::WCH55x_EnumDevices($devices, $capacity, [ref]$line, [ref]$type, [ref]$extra)
-    if ($count -gt 0) { break }
+    if ($HubPort) {
+        $paths = @(Get-IspUsbPaths)
+        $target = Find-IspHubTarget $paths
+        if ($target) {
+            # USB enumeration in the bundled DLL scans CH375 indices up to capacity,
+            # appending accepted devices. Adding one slot must append exactly our target.
+            if ($target.DriverIndex -gt 0) {
+                $deviceIndex = [BridgeWchIsp]::WCH55x_EnumDevices($devices, $target.DriverIndex,
+                    [ref]$line, [ref]$type, [ref]$extra)
+                for ($index = 0; $index -lt $deviceIndex; $index++) {
+                    [void][BridgeWchIsp]::WCH55x_CloseDevice($index)
+                }
+                if ([BridgeWchIsp]::WCH55x_SetIspOption($options) -eq 0) {
+                    throw "WCH USB ISP option initialization failed for $TargetMcu."
+                }
+            }
+            $line = [byte]0
+            $type = [byte]0
+            $count = [BridgeWchIsp]::WCH55x_EnumDevices($devices, ($target.DriverIndex + 1),
+                [ref]$line, [ref]$type, [ref]$extra)
+            break
+        }
+    } else {
+        $count = [BridgeWchIsp]::WCH55x_EnumDevices($devices, $capacity, [ref]$line, [ref]$type, [ref]$extra)
+        if ($count -gt 0) { break }
+    }
     if ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds) { Start-Sleep -Milliseconds 250 }
 } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
 
 if ($count -eq 0) {
+    if ($HubPort) { throw "No $TargetMcu factory USB ISP device found on Hub port $HubPort." }
     throw "No $TargetMcu factory USB ISP device found. Hold the factory BOOT key while powering the board."
 }
 try {
-    if ($count -ne 1) {
+    if ($HubPort) {
+        $currentPaths = @(Get-IspUsbPaths)
+        $currentTarget = Find-IspHubTarget $currentPaths
+        if ($count -ne ($deviceIndex + 1) -or ($paths -join "`n") -cne ($currentPaths -join "`n") -or
+            !$currentTarget -or $currentTarget.Location -ne $target.Location) {
+            throw "USB ISP could not confirm the target on Hub port $HubPort. Retry with the USB connections stable."
+        }
+        Write-Host "Selected Hub port $HubPort via $($target.Location) (ISP index $deviceIndex)."
+    } elseif ($count -ne 1) {
         throw 'Multiple USB ISP devices found. Disconnect all boards except the target.'
     }
     if ($line -ne $romLine -or $type -ne $chipType) {
@@ -310,7 +411,7 @@ try {
     }
     $handle = [Runtime.InteropServices.GCHandle]::Alloc($devices, [Runtime.InteropServices.GCHandleType]::Pinned)
     try {
-        if ([BridgeWchIsp]::WCH55x_GetIspDeviceInfor(0, $handle.AddrOfPinnedObject()) -eq 0) {
+        if ([BridgeWchIsp]::WCH55x_GetIspDeviceInfor($deviceIndex, $handle.AddrOfPinnedObject()) -eq 0) {
             throw "Could not read $TargetMcu USB ISP device information."
         }
     } finally {
@@ -325,7 +426,7 @@ try {
     } else {
         Write-Host "Programming $bootloaderPath at 0x0000 ($($code.Length) bytes)..."
     }
-    if ([BridgeWchIsp]::WCH55x_FlashProgramB(0, $code, $code.Length, 1,
+    if ([BridgeWchIsp]::WCH55x_FlashProgramB($deviceIndex, $code, $code.Length, 1,
             [IntPtr]::Zero, 0, [IntPtr]::Zero) -eq 0) {
         throw 'WCH USB ISP reported programming failure.'
     }

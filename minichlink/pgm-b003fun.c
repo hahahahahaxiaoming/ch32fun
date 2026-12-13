@@ -763,7 +763,10 @@ int B003DetermineChipType( void * dev )
 			case 0x006: iss->target_chip = &ch32v006; break;
 			case 0x007: iss->target_chip = &ch32v007; break;
 			case 0x033: iss->target_chip = &ch32x033; break;
-			case 0x035: iss->target_chip = &ch32x035; break;
+			case 0x035:
+				// CH32X033F8P also uses the 0x035 prefix, with part code 0x035A.
+				iss->target_chip = (chip_id >> 16) == 0x035a ? &ch32x033 : &ch32x035;
+				break;
 			case 0x103: iss->target_chip = &ch32l103; break;
 			case 0x203: iss->target_chip = &ch32v203; break;
 			case 0x208: iss->target_chip = &ch32v208; break;

@@ -62,10 +62,12 @@ make
 
 让目标板进入**原厂 USB ISP**，按板型双击对应脚本，一次写入 Bootloader 和 APP。
 
-- UART 使用 `tools/flash_factory_CH570_uart.bat`。
-- RS485 使用 `tools/flash_factory_CH570_rs485.bat`。
+- 只连接一块原厂 ISP 设备时，UART 使用 [flash_factory_CH570_uart.bat](tools/flash_factory_CH570_uart.bat)，RS485 使用 [flash_factory_CH570_rs485.bat](tools/flash_factory_CH570_rs485.bat)。
+- 固定选口时，UART 用 [flash_factory_CH570_uart_hub1.bat](tools/flash_factory_CH570_uart_hub1.bat) 选择 WCH Hub 的 1 号口，RS485 用 [flash_factory_CH570_rs485_hub4.bat](tools/flash_factory_CH570_rs485_hub4.bat) 选择 4 号口。
 
-两个 BAT 都调用共享的 `../tools/flash_wch_isp.ps1`。当前 `EraseCodeFlash=$true`，会先整片擦除 CodeFlash。
+固定选口的脚本匹配 WCH Hub 的硬件 ID `VID_1A86&PID_8091`。用 `-DetectOnly` 核对端口；有多台同型号 Hub 接入 ISP 设备时，可用 `CH570_ISP_HUB_LOCATION` 指定目标 Hub 的 USB 位置路径。
+
+这些脚本都调用共享的 `../tools/flash_wch_isp.ps1`。当前 `EraseCodeFlash=$true`，会先整片擦除 CodeFlash。
 
 ## 通过 USB 单独烧录 Bootloader
 

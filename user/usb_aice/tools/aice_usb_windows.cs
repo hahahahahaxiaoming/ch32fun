@@ -22,6 +22,10 @@ public static class DaplinkUpgradeUsb {
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CM_Locate_DevNodeW(out uint node, string deviceId, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Get_Parent(out uint parent, uint node, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint CM_Get_Device_IDW(uint node, StringBuilder buffer, uint length, uint flags);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
     private static extern uint CM_Get_DevNode_PropertyW(uint node, ref PropertyKey key,
         out uint type, [Out] byte[] buffer, ref uint size, uint flags);
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -92,6 +96,14 @@ public static class DaplinkUpgradeUsb {
             return new string[0];
         return Encoding.Unicode.GetString(buffer, 0, (int)size)
             .Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    public static string ParentDeviceId(string deviceId) {
+        uint node, parent;
+        if (CM_Locate_DevNodeW(out node, deviceId, 0) != 0 || CM_Get_Parent(out parent, node, 0) != 0)
+            return null;
+        var id = new StringBuilder(512);
+        return CM_Get_Device_IDW(parent, id, (uint)id.Capacity, 0) == 0 ? id.ToString() : null;
     }
 
     private static void CheckWinUsb(bool ok, string action) {

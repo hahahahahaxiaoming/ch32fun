@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 if not "%~2"=="" goto :usage
 if /i "%~1"=="-DryRun" (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0upgrade_CH570.ps1" -BootMode -DryRun
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\..\tools\flash_minichlink.ps1" -TargetMcu CH570 -Mode aice -BootMode -DryRun
     exit /b
 )
 if not "%~1"=="" goto :usage
