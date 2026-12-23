@@ -5,6 +5,12 @@
 #include "sdp_dim_profiles.h"
 #include "../usb_bootloader/boot_config.h"
 
+#if defined(CH32X033)
+#define AICE_LED_PIN PA7
+#else
+#define AICE_LED_PIN BOOT_LED_PIN
+#endif
+
 static unsigned sdp_sample_early;
 static unsigned sdp_delay_cycles;
 static unsigned sdp_turnaround_cycles;
@@ -1601,7 +1607,7 @@ void sdp_reset(void)
 {
     transfer_led_state = TRANSFER_LED_IDLE;
     sdp_release_pins();
-    funDigitalWrite(BOOT_LED_PIN, 1);
+    funDigitalWrite(AICE_LED_PIN, 1);
     target_poll_interval = 0;
 }
 
@@ -1617,11 +1623,11 @@ void sdp_init(void)
     R16_PIN_ALTERNATE &= ~RB_PIN_DEBUG_EN;
 #endif
     sdp_release_pins();
-    funDigitalWrite(BOOT_LED_PIN, 1);
+    funDigitalWrite(AICE_LED_PIN, 1);
 #if defined(CH32X033)
-    funPinMode(BOOT_LED_PIN, GPIO_CFGLR_OUT_2Mhz_PP);
+    funPinMode(AICE_LED_PIN, GPIO_CFGLR_OUT_2Mhz_PP);
 #else
-    funPinMode(BOOT_LED_PIN, GPIO_ModeOut_PP_5mA);
+    funPinMode(AICE_LED_PIN, GPIO_ModeOut_PP_5mA);
 #endif
 }
 
@@ -1644,7 +1650,7 @@ unsigned sdp_check_connection(void)
     if (!connected) {
         target_poll_interval = SDP_DISCONNECTED_POLL_TICKS;
         transfer_led_state = TRANSFER_LED_IDLE;
-        funDigitalWrite(BOOT_LED_PIN, 1);
+        funDigitalWrite(AICE_LED_PIN, 1);
     }
     return connected;
 }
@@ -1676,7 +1682,7 @@ uint32_t sdp_scan(unsigned restart)
     const unsigned connected = id == BP26_IDCODE;
     if (!connected || !was_connected) {
         transfer_led_state = TRANSFER_LED_IDLE;
-        funDigitalWrite(BOOT_LED_PIN, !connected);
+        funDigitalWrite(AICE_LED_PIN, !connected);
     }
     target_poll_interval = connected ? SDP_CONNECTED_POLL_TICKS : SDP_DISCONNECTED_POLL_TICKS;
     last_target_poll = profiled_scan_start;
@@ -1709,7 +1715,7 @@ static void note_target_transfer(void)
     if (transfer_led_state == TRANSFER_LED_IDLE) {
         transfer_led_tick = last_transfer_tick;
         transfer_led_state = TRANSFER_LED_ON;
-        funDigitalWrite(BOOT_LED_PIN, 1);
+        funDigitalWrite(AICE_LED_PIN, 1);
     }
 }
 
@@ -1720,11 +1726,11 @@ void sdp_update_led(uint32_t now)
 
     if (now - last_transfer_tick >= TRANSFER_LED_IDLE_TIMEOUT) {
         transfer_led_state = TRANSFER_LED_IDLE;
-        funDigitalWrite(BOOT_LED_PIN, 0);
+        funDigitalWrite(AICE_LED_PIN, 0);
     } else if (now - transfer_led_tick >= TRANSFER_LED_HALF_PERIOD) {
         transfer_led_tick = now;
         transfer_led_state = transfer_led_state == TRANSFER_LED_ON ? TRANSFER_LED_OFF : TRANSFER_LED_ON;
-        funDigitalWrite(BOOT_LED_PIN, transfer_led_state == TRANSFER_LED_ON);
+        funDigitalWrite(AICE_LED_PIN, transfer_led_state == TRANSFER_LED_ON);
     }
 }
 

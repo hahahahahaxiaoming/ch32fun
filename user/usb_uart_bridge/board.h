@@ -11,7 +11,7 @@
 /* USART3 remap 1. Use port C pin numbers for GPIOC->CFGXR. */
 #define UART_TX_PIN 18u /* PC18 */
 #define UART_RX_PIN 19u /* PC19 */
-#define BRIDGE_LED_PIN PA6
+#define BRIDGE_LED_PIN PA7
 #else
 #define UART_TX_PIN PA3
 #define UART_RX_PIN PA2

@@ -13,6 +13,7 @@ static uint8_t ready;
 #if defined(CH32X033)
 #define UART_TX_DMA DMA1_Channel2
 #define UART_RX_DMA DMA1_Channel3
+#define UART_TX_CFG_SHIFT ((UART_TX_PIN - 16u) * 4u)
 /* Service at least every millisecond. Even at 3 Mbaud, 8N1 is 300 bytes/ms. */
 #define UART_RX_DMA_SIZE 1024
 static uint8_t rx_dma_data[UART_RX_DMA_SIZE];
@@ -320,6 +321,9 @@ static void apply_pending_line(void) {
     uint16_t div = pending_line.divisor;
 #if defined(CH32X033)
     if (!div || (ready && !(BRIDGE_UART->STATR & USART_STATR_TC))) return;
+    /* Bias TX high while USART3 is disabled for line reconfiguration. */
+    GPIOC->CFGXR = (GPIOC->CFGXR & ~(0xfu << UART_TX_CFG_SHIFT)) |
+                  (GPIO_CFGLR_IN_PUPD << UART_TX_CFG_SHIFT);
     BRIDGE_UART->CTLR1 = 0;
     UART_RX_DMA->CFGR = 0;
     BRIDGE_UART->BRR = div;
@@ -367,6 +371,8 @@ static void apply_pending_line(void) {
     pending_line.divisor = 0;
 #if defined(CH32X033)
     BRIDGE_UART->CTLR1 = pending_line.ctlr1 | USART_CTLR1_UE | USART_CTLR1_TE | USART_CTLR1_RE;
+    GPIOC->CFGXR = (GPIOC->CFGXR & ~(0xfu << UART_TX_CFG_SHIFT)) |
+                  (GPIO_CFGLR_OUT_10Mhz_AF_PP << UART_TX_CFG_SHIFT);
 #else
     BRIDGE_UART->IER = RB_IER_TXD_EN | RB_IER_RECV_RDY | RB_IER_LINE_STAT;
 #endif
@@ -537,11 +543,11 @@ void bridge_init(void) {
     /* Remap USART3 to PC18/PC19 and release those pins from SDI. */
     AFIO->PCFR1 = (AFIO->PCFR1 & ~(AFIO_PCFR1_USART3_REMAP | AFIO_PCFR1_SWJ_CFG)) |
                   AFIO_PCFR1_USART3_REMAP_0 | AFIO_PCFR1_SWJ_CFG_DISABLE;
-    const unsigned tx_shift = (UART_TX_PIN - 16u) * 4u;
     const unsigned rx_shift = (UART_RX_PIN - 16u) * 4u;
-    GPIOC->CFGXR = (GPIOC->CFGXR & ~((0xfu << tx_shift) | (0xfu << rx_shift))) |
-                  (GPIO_CFGLR_OUT_10Mhz_AF_PP << tx_shift) |
-                  (GPIO_CFGLR_IN_FLOAT << rx_shift);
+    GPIOC->BSXR = (1u << (UART_TX_PIN - 16u)) | (1u << (UART_RX_PIN - 16u));
+    GPIOC->CFGXR = (GPIOC->CFGXR & ~((0xfu << UART_TX_CFG_SHIFT) | (0xfu << rx_shift))) |
+                  (GPIO_CFGLR_IN_PUPD << UART_TX_CFG_SHIFT) |
+                  (GPIO_CFGLR_IN_PUPD << rx_shift);
     UART_TX_DMA->CFGR = 0;
     UART_RX_DMA->CFGR = 0;
     DMA1->INTFCR = DMA1_IT_GL2 | DMA1_IT_GL3;
