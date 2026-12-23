@@ -163,7 +163,7 @@ if ($TargetMcu -eq 'CH32X033') {
             Write-Host "python.exe -B ""$enterBoot"" --ch32x033"
             Write-Host 'Wait for HID Bootloader at the original USB port.'
         } else {
-            Write-Host 'Hold PA6 during power-up or reset to enter the custom HID Bootloader.'
+            Write-Host 'Hold PA7 during power-up or reset to enter the custom HID Bootloader (PA6 on older firmware).'
         }
         Write-Host """$minichlink"" -C b003boot -w ""$($app.Path)"" $appAddress -b"
         return
@@ -177,7 +177,7 @@ if ($TargetMcu -eq 'CH32X033') {
     if ($Mode -eq 'aice') {
         Add-Type -Path (Join-Path $aiceTools 'aice_usb_windows.cs')
         if ($BootMode) {
-            Write-Host 'Hold PA6 during power-up or reset to enter the custom HID Bootloader.'
+            Write-Host 'Hold PA7 during power-up or reset to enter the custom HID Bootloader (PA6 on older firmware).'
             Wait-UsbDevice 'USB\\VID_1209&PID_B003\\' 'HID Bootloader'
         }
         $devices = [DaplinkUpgradeUsb]::UsbDevices()
@@ -198,7 +198,7 @@ if ($TargetMcu -eq 'CH32X033') {
         }
         Wait-AiceUsb $bootId $location 10 -Hid
     } else {
-        Write-Host 'Hold PA6 during power-up or reset to enter the custom HID Bootloader.'
+        Write-Host 'Hold PA7 during power-up or reset to enter the custom HID Bootloader (PA6 on older firmware).'
         Wait-UsbDevice 'USB\\VID_1209&PID_B003\\' 'HID Bootloader'
     }
     $previousErrorPreference = $ErrorActionPreference

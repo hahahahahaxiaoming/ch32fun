@@ -36,7 +36,7 @@ while bus:
     bus=bus.contents.next
 if len(found)!=1: raise SystemExit(f'Expected one AICE, found {len(found)}')
 if require_ch32x033 and bytes(found[0].contents.descriptor)[12:14] != b'\x30\x03':
-    raise SystemExit('AICE lacks the CH32X033 USB upgrade firmware. Use PA6 and -BootMode once.')
+    raise SystemExit('AICE lacks the CH32X033 USB upgrade firmware. Use PA7 (PA6 on older Bootloader firmware) and -BootMode once.')
 handle=usb.usb_open(found[0])
 if not handle: raise SystemExit(usb.usb_strerror())
 try:
@@ -52,7 +52,7 @@ try:
             raise SystemExit(f'BOOT write failed: {usb.usb_strerror()!r}')
         reply=c.create_string_buffer(2)
         if usb.usb_bulk_read(handle,0x83,reply,2,1500) != 2 or reply.raw != b'\x80\x00':
-            key = 'PA6' if require_ch32x033 else 'PA7'
+            key = 'PA7 (PA6 on older Bootloader firmware)' if require_ch32x033 else 'PA7'
             raise SystemExit(f'BOOT was not acknowledged. For an older firmware, use {key} and -BootMode.')
     finally:
         usb.usb_release_interface(handle,0)

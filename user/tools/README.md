@@ -10,8 +10,8 @@
 | USB UART | [flash_factory_CH32X033_uart.bat](../usb_uart_bridge/tools/flash_factory_CH32X033_uart.bat) | [flash_CH32X033_uart.bat](../usb_uart_bridge/tools/flash_CH32X033_uart.bat) |
 
 - 首次下载时让板子进入芯片的原厂 USB ISP。脚本直接调用 WCH USB ISP DLL，将 Bootloader 与 APP 合并烧录到 `0x08000000`，APP 位于 `0x08001000`。
-- AICE 正常连接时，升级脚本通过 USB 请求进入 HID Boot，等同一 USB 端口切换完成后只更新 APP。这个流程需要新版 AICE APP、配套 Bootloader、Python 3 和 libusb-win32。旧 AICE APP 可按住 PA6 复位，再用 `flash_CH32X033.bat -BootMode` 手动更新。旧 Bootloader 需用原厂 ISP 首次下载脚本更新。
-- USB UART 升级继续按住 PA6 上电或复位，进入 `1209:B003` HID Boot 后运行升级脚本。Windows 上构建 minichlink 需要 `make` 和 MinGW-w64 GCC。
+- AICE 正常连接时，升级脚本通过 USB 请求进入 HID Boot，等同一 USB 端口切换完成后只更新 APP。这个流程需要新版 AICE APP、配套 Bootloader、Python 3 和 libusb-win32。旧 AICE APP 可按住 PA7 复位（旧版 Bootloader 用 PA6），再用 `flash_CH32X033.bat -BootMode` 手动更新。旧 Bootloader 需用原厂 ISP 首次下载脚本更新。
+- USB UART 升级时按住 PA7 上电或复位（旧版 Bootloader 用 PA6），进入 `1209:B003` HID Boot 后运行升级脚本。Windows 上构建 minichlink 需要 `make` 和 MinGW-w64 GCC。
 - 四个脚本均支持 `-DryRun`。两个首次下载脚本也支持 `-ImageOnly`，只在对应 APP 的构建目录生成合并镜像。
 - `WCHISPTool_CH32Vxxx` 只需保留 `WCH55xISPDLL.dll` 和它直接依赖的 `CH343PT.DLL`。系统还需装有 WCH USB ISP 驱动提供的 32 位 `CH375DLL.DLL`。
 - PowerShell 首次下载使用 `flash_wch_isp.ps1 -TargetMcu CH32X033 -Mode aice`，升级使用 `flash_minichlink.ps1 -TargetMcu CH32X033 -Mode aice`。串口桥将 `-Mode aice` 换成 `-Mode uart`。省略 `-TargetMcu` 时使用 CH570。

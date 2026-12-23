@@ -9,7 +9,7 @@
 - 1 M、1.5 M、2 M、3 Mbaud 的标称分频误差为 0。2.5 Mbaud 的标称实际值约为 2.526 Mbaud，分频误差约 +1.05%，实际值还受内部时钟精度影响。
 - PC19（RX）启用内部上拉。PC18（TX）在串口初始化和重新配置时启用上拉，USART3 工作时使用推挽输出，空闲电平为高。
 - PA7 高电平点亮，空闲时常亮。任一方向有数据时先灭约 50 ms，持续传输时闪烁，空闲后恢复常亮。
-- 首次用 [flash_factory_CH32X033_uart.bat](tools/flash_factory_CH32X033_uart.bat) 通过原厂 ISP 下载。后续按住 PA6 复位进入 HID Bootloader，用 [flash_CH32X033_uart.bat](tools/flash_CH32X033_uart.bat) 更新 APP。PA6 共用按键接线见 [CH32X033 Bootloader 配置](../usb_bootloader/README.md#ch32x033f8p6-配置)。
+- 首次用 [flash_factory_CH32X033_uart.bat](tools/flash_factory_CH32X033_uart.bat) 通过原厂 ISP 下载。后续按住 PA7 复位进入 HID Bootloader（旧版用 PA6），用 [flash_CH32X033_uart.bat](tools/flash_CH32X033_uart.bat) 更新 APP。恢复按键接线见 [CH32X033 Bootloader 配置](../usb_bootloader/README.md#ch32x033f8p6-配置)。
 
 ## CH570 配置
 
