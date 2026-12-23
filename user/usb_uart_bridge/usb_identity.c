@@ -4,7 +4,7 @@ struct bridge_serial_descriptor bridge_serial;
 
 void usb_identity_init(void) {
 #if defined(CH32X033)
-    const uint32_t words[] = {ESIG->UID0, ESIG->UID1, ESIG->UID2};
+    const uint32_t words[] = {ESIG->UID0, ESIG->UID1};
 #else
     /* Read the same memory-mapped factory MAC as minichlink's CH570 HID backend. */
     volatile const uint32_t *rom_mac = ROM_CFG_MAC_ADDR;
