@@ -255,7 +255,7 @@ if ($DryRun) {
         if ($Mode) { Write-Host "$TargetMcu factory image: $($app.FactoryPath) ($($code.Length) bytes)" }
     }
     if ($isX033) {
-        Write-Host 'CH32X033F8P USB profile. Restart after download.'
+        Write-Host "CH32X033F8P USB profile. Restart after download. EraseCodeFlash=$EraseCodeFlash"
     } else {
         Write-Host "CodeProtect=$CodeProtect ResetPinEnabled=$ResetPinEnabled ResetPin=$ResetPin IndependentWatchdog=$IndependentWatchdog"
         Write-Host "SerialNoButton=$SerialNoButton RunAfterDownload=$RunAfterDownload EraseCodeFlash=$EraseCodeFlash ProtectBytes=$ProtectBytes DownloadBaud=$DownloadBaud"
@@ -289,6 +289,7 @@ $options[906] = 1 # USB profile.
 if ($isX033) {
     # WCHISPTool CH32V V3.11 CH32X033F8P USB profile.
     $options[22] = 1 # Restart after download.
+    $options[857] = [byte]$EraseCodeFlash
     $options[918] = 1
     $options[922] = 1 # Reset on Stop.
     $options[926] = 1 # Reset on Standby.
@@ -420,7 +421,7 @@ try {
     Write-Host "Detected $TargetMcu in factory USB ISP."
     if ($DetectOnly) { exit 0 }
 
-    if (!$isX033 -and $EraseCodeFlash) { Write-Host 'Full CodeFlash erase is enabled.' }
+    if ($EraseCodeFlash) { Write-Host 'Full CodeFlash erase is enabled.' }
     if ($Mode) {
         Write-Host "Programming Bootloader and $Mode APP at offset 0x1000 from $downloadAddress ($($code.Length) bytes)..."
     } else {
