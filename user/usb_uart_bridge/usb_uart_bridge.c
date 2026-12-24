@@ -71,5 +71,9 @@ int main(void) {
     PWR->CTLR |= PWR_CTLR_PVDE;
 #endif
     USBFSSetup();
+#if defined(CH32X033)
+    while (1) __asm__ volatile("nop");
+#else
     while (1) __asm__ volatile("wfi");
+#endif
 }
