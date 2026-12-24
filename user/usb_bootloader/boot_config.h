@@ -16,8 +16,8 @@
 #define BOOT_APP_VECTOR_TAG 0xF3F9BDA9u
 #elif defined(CH32X033)
 #define BOOT_COMMON_FLASH_END 0x0000F800u
-#define BOOT_LED_PIN PA6
-#define BOOT_BUTTON_PIN PA7
+#define BOOT_LED_PIN PA7
+#define BOOT_BUTTON_PIN PA6
 #define BOOT_APP_VECTOR_TAG 0xF033BDA9u
 #define BOOT_APP_VECTOR_OFFSET 0x100u
 /* Last 16 bytes of SRAM are excluded from the Bootloader and APP stacks. */
