@@ -11,14 +11,11 @@ void usb_identity_init(void) {
     const uint32_t words[] = {rom_mac[0], rom_mac[1]};
 #endif
     const uint8_t *uid = (const uint8_t *)words;
-    const char *prefix = BRIDGE_SERIAL_PREFIX;
     const char hex[] = "0123456789ABCDEF";
     bridge_serial.length = sizeof(bridge_serial);
     bridge_serial.type = 3;
-    unsigned pos = 0;
-    for (; prefix[pos]; pos++) bridge_serial.text[pos] = prefix[pos];
     for (unsigned i = 0; i < BRIDGE_UID_BYTES; i++) {
-        bridge_serial.text[pos++] = hex[uid[i] >> 4];
-        bridge_serial.text[pos++] = hex[uid[i] & 15];
+        bridge_serial.text[2 * i] = hex[uid[i] >> 4];
+        bridge_serial.text[2 * i + 1] = hex[uid[i] & 15];
     }
 }
